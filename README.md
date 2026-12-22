@@ -1,6 +1,14 @@
 # Sonix Player
 
-This is my copy of the sonix player repo (Not forked, the repo's hash is SHA256 oops). The build guides and such are the same as the old repo which you can find [here](https://github.com/Tartarus6/sonix-player/blob/main/README.md)
+This is my copy of the sonix player repo (Not forked, the repo's hash is SHA256 oops). The build guides and such are the same as the old repo which you can find [here](https://github.com/Tartarus6/sonix-player/blob/main/README.md).
+
+All credit goes to the original creators, I'm just building on their already amazing work!!! Thank you so much!!!
+
+# Building
+
+> Note: The instructions are different for host (Simulator builds) See [Building for Host](#Host).
+
+## Device
 
 For the build assuming you have all the deps you need to build for target you do the following:
 
@@ -30,6 +38,30 @@ Run shell script to build:
 
 `--strip-debug-tools` not required, but it saves a few MB of storage.
 
+## Host
+
+Run build:
+
+```sh
+make host -j$(nproc)
+```
+
+Move needed assets for full functionality:
+
+```sh
+cp -r ./sonix-packer/assets/R1/usr ./
+```
+
+> Note: The above command moves the assets to the current directory, you should run this command wherever the `sonix_player_host` executable is.
+
+Run host:
+
+```sh
+./sonix_player_host
+```
+
+# Differences
+
 You may be asking yourself what the differences are between this and stock sonix-os, and I'll tell you. It's mostly style choices and minor features/improvements.
 
 Firstly, I passed over key parts of sonix-os like the music library and shared utils and fixed bugs and small security issues.
@@ -37,3 +69,14 @@ Firstly, I passed over key parts of sonix-os like the music library and shared u
 Second, this contains non-stock features/pages. The UI is a touch different, taking theming inspo from the [Rekkod mod](https://github.com/Rekkod-Tree/sonix-player-rekkod-mod), and adding the stats page from [Sonix Visualiser](https://github.com/josephmalam/sonix-visualiser) under More > Stats.
 
 I do plan on adding more stuff in regards to UI in the future, for example I'm currently working on a redo of the library/all-track shuffle feature the music library implements, which I'll push here later. It'll move it to a easier to spot place, and it'll also make the queueing smarter and MUCH more performant (Currently it puts all tracks in the queue which is bad for large libraries perf wise and such)
+
+| This fork | Stock sonix |
+|:-------------|:--------------:|
+| Stats Page     | No        |
+| Radio     | Partial (Lacks some smart features and bug fixes)       |
+| Waveform Improvements       | No        |
+| Stability Bug fixes       | Partial (Already relatively stable, this repo just contains additional hardening)      |
+| Theming Changes       | No        |
+| Additional features/fixes not in upstream sonix (Sonix-os PRs: [220](https://github.com/Tartarus6/sonix-player/pull/220), [214](https://github.com/Tartarus6/sonix-player/pull/214), [184](https://github.com/Tartarus6/sonix-player/pull/184), [178](https://github.com/Tartarus6/sonix-player/pull/178), [177](https://github.com/Tartarus6/sonix-player/pull/177), [167](https://github.com/Tartarus6/sonix-player/pull/167)  )     | No (Not merged as of now)       |
+
+I would recommend **stock sonix** to most people, unless you want any of these bonus features, as I'm the sole maintainer (and user currently), so support may not be the best.
