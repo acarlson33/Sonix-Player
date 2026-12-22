@@ -56,6 +56,7 @@ This is everything Sonix Player can do today, on both the **R1** and the **R3 Pr
 - **ReplayGain** - off, by track or by album, read from the tags.
 - **Remember track** - the queue and the position are still there after a restart. You can also open Now Playing straight away at startup.
 - **Sleep timer** - set a time and the playback pauses by itself when it runs out. There is one for music, one for audiobooks and one for podcasts.
+- **Library Radio** - shuffles all of your songs in a 50 song queue with customizable priority options without duplicates, moved from "All music" section to dedicated area
 
 ## Now Playing
 
@@ -181,6 +182,7 @@ This is everything Sonix Player can do today, on both the **R1** and the **R3 Pr
 - **Lock the buttons** with the screen off: volume down + power. The power button and the remote always work.
 - **Keyboard** - thirteen layouts (English, Italian, German, Spanish, French, Dutch, Polish, Brazilian Portuguese, Czech, Russian, Ukrainian, Norwegian, Japanese), as a full keyboard or as a phone keypad (T9). Japanese types romaji as hiragana or katakana, has a ten-key kana pad (tap a key again, or flick it, for the next kana of its row) and offers kanji candidates for the hiragana before the caret.
 - **Screenshots** - turn them on in Settings > More, then press volume up + power to save the screen to the card.
+- **Settings touch control improvements** - Improved settings touch controls to be more android-like in nature (Click anywhere in row to change toggle state)
 
 ## Screen and appearance
 
