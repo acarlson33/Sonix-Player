@@ -31,4 +31,7 @@ bool browser_can_go_up(void); // true when the chevron/swipe walks up a folder i
 // navigates through the rows and the back button.
 void browser_open_dir_public(const char *path);
 
+// Browse for an .m3u/.m3u8 file and import its tracks into Favourites.
+void browser_pick_favorites_m3u(void);
+
 #endif /* BROWSER_H */

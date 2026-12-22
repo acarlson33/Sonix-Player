@@ -4,6 +4,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
+
+#include "listeningstats.h"
 
 // The music index.
 //
@@ -425,6 +428,7 @@ long library_track_duration(const char *path);
 
 // Stars/unstars a track. Returns the new state (true = it is now a favourite).
 bool library_fav_toggle(const char *path, const char *name, const char *artist);
+bool library_fav_add(const char *path, const char *name, const char *artist);
 
 // One more play of `path`, counted for the Most played list. Called once a
 // play has gone on long enough to count (playcount.h).
@@ -611,6 +615,15 @@ int library_index_find_name(const library_index_t *ix, const char *name);
 // Favourites count separately from the index: starring a track rewrites one row
 // of one table and must not invalidate a list of tracks.
 unsigned library_revision(library_list_t kind);
+
+// Listening stats (daily aggregates used by Stats page).
+unsigned library_stats_session(void);
+unsigned library_stats_revision(void);
+void library_stats_record(unsigned session, const char *path, const char *day, double seconds, int plays);
+
+int library_play_count_for_path(const char *path);
+bool library_is_favorite_path(const char *path);
+void library_stats_read(stats_period_t period, time_t now, listening_stats_t *out);
 
 // Search across the index, one callback per hit. `path` is set for tracks
 // only. Returns the number of hits delivered.

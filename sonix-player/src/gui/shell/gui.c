@@ -69,6 +69,8 @@
 #include "src/system/streaming/radio.h"
 #include "src/gui/streaming/radiopage.h"
 #include "src/gui/library/search.h"
+#include "src/gui/library/statspage.h"
+#include "src/gui/library/radiolibrary.h"
 #include "src/gui/settings/settings.h"
 #include "src/gui/settings/systempage.h"
 #include "src/gui/shell/setupwifi.h"
@@ -629,6 +631,9 @@ void gui_init(gui_config_t *cfg) {
 	dlna_screen = lv_obj_create(NULL);
 	sonixlink_screen = lv_obj_create(NULL);
 	morepage_screen = lv_obj_create(NULL);
+	statspage_screen = lv_obj_create(NULL);
+	statslist_screen = lv_obj_create(NULL);
+	radiolibrary_screen = lv_obj_create(NULL);
 	filespage_screen = lv_obj_create(NULL);
 	textview_screen = lv_obj_create(NULL);
 	imageview_screen = lv_obj_create(NULL);
@@ -690,6 +695,8 @@ void gui_init(gui_config_t *cfg) {
 	ebookmarkspage_init(cfg);
 	ebooksettings_init(cfg); // likewise: the other corner button opens this
 	ebookpage_init(cfg);
+	statspage_init(cfg);
+	radiolibrary_init(cfg);
 	morepage_init(cfg);
 	textview_init(cfg);	 // before filespage: a text file tapped there opens here
 	imageview_init(cfg); // likewise, for a picture
@@ -741,7 +748,7 @@ void gui_init(gui_config_t *cfg) {
 		// only way out of it.
 		medialist_tracks_screen, medialist_albums_screen, audiobooks_screen, wireless_screen,
 		streaming_screen,		 radiopage_screen,	radiolist_screen,	radiosearch_screen,
-		morepage_screen,
+		morepage_screen,		 statspage_screen,	statslist_screen,	 radiolibrary_screen,
 	};
 	for (size_t i = 0; i < sizeof(player_swipe_screens) / sizeof(player_swipe_screens[0]); i++) {
 		player_sheet_attach_drag(player_swipe_screens[i], true);
@@ -762,7 +769,7 @@ void gui_init(gui_config_t *cfg) {
 		wifisettings_screen,
 		btsettings_screen, btaudio_screen,	 airpodspage_screen, airplay_screen,   streaming_screen,
 		radiopage_screen,  radiolist_screen, radiosearch_screen,
-		dlna_screen,	   sonixlink_screen,	 morepage_screen,	  gearboypage_screen, metronomepage_screen,
+		dlna_screen,	   sonixlink_screen,	 morepage_screen,	  statspage_screen, statslist_screen, radiolibrary_screen, gearboypage_screen, metronomepage_screen,
 	};
 	for (size_t i = 0; i < sizeof(back_swipe_screens) / sizeof(back_swipe_screens[0]); i++) {
 		switcher_attach_back_gesture(back_swipe_screens[i]);

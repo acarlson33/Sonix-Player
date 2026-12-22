@@ -101,6 +101,7 @@ static lv_style_t style_list_error;
 // Root of the browsable area (the SD card mount point). Navigation is not
 // allowed to go above this directory.
 static char root_path[512];
+static bool pick_favorites_m3u;
 
 // The button that jumps back to the card's root, top right. Hidden while the
 // browser is already there: a control that would do nothing is one the eye has
@@ -921,6 +922,14 @@ static void entry_clicked_cb(lv_event_t *e) {
 		pending_scroll = -1;
 		browser_open_dir(full_path);
 	} else {
+		if (pick_favorites_m3u) {
+			const char *ext = strrchr(full_path, '.');
+			if (ext && (strcasecmp(ext, ".m3u") == 0 || strcasecmp(ext, ".m3u8") == 0)) {
+				pick_favorites_m3u = false;
+				playlistpage_import_favorites_from_m3u(full_path);
+			}
+			return;
+		}
 		player_play_file(full_path);
 		switch_screen(player_screen);
 	}
@@ -1016,7 +1025,14 @@ static void shuffle_button_cb(lv_event_t *e) {
 	switch_screen(player_screen);
 }
 
-void browser_open_dir_public(const char *path) { browser_open_dir(path); }
+void browser_pick_favorites_m3u(void) {
+	browser_open_dir_public(root_path[0] ? root_path : "/");
+	pick_favorites_m3u = true;
+	switch_screen(browser_screen);
+}
+
+void browser_open_dir_public(const char *path) {
+	pick_favorites_m3u = false; browser_open_dir(path); }
 
 void browser_refresh(void) {
 	if (current_path[0]) {

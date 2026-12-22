@@ -14,6 +14,9 @@
 #include "src/system/playback/device_state.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/radio.h"
+#include "src/system/library/libraryradio.h"
+#include "src/system/audio/waveform.h"
+#include "src/system/playback/playlist.h"
 
 #define TICK_MS 1000
 
@@ -52,6 +55,9 @@ static struct {
 	char artist[FIELD_MAX];
 	char title[FIELD_MAX];
 	char album[FIELD_MAX];
+	double stats_reported;
+	char stats_day[11];
+	unsigned stats_session;
 } play;
 
 static double boot_seconds(void) {
@@ -65,6 +71,38 @@ static double boot_seconds(void) {
 
 static void copy_field(char *dst, const char *src) { snprintf(dst, FIELD_MAX, "%s", src ? src : ""); }
 
+static void stats_flush(bool force) {
+	if (!play.file[0]) {
+		return;
+	}
+	double delta = play.listened - play.stats_reported;
+	if (delta <= 0) {
+		return;
+	}
+	if (!force && delta < 5.0) {
+		return;
+	}
+	time_t now = time(NULL);
+	struct tm tm_now;
+	localtime_r(&now, &tm_now);
+	char day[11] = "";
+	strftime(day, sizeof(day), "%Y-%m-%d", &tm_now);
+	if (!play.stats_day[0]) {
+		snprintf(play.stats_day, sizeof(play.stats_day), "%s", day);
+		play.stats_session = library_stats_session();
+	}
+	/* day changed: flush remainder into previous day bucket */
+	if (strcmp(play.stats_day, day) != 0) {
+		library_stats_record(play.stats_session, play.file, play.stats_day, delta, 0);
+		play.stats_reported = play.listened;
+		snprintf(play.stats_day, sizeof(play.stats_day), "%s", day);
+		play.stats_session = library_stats_session();
+		return;
+	}
+	library_stats_record(play.stats_session, play.file, play.stats_day, delta, 0);
+	play.stats_reported = play.listened;
+}
+
 bool playcount_play_counts(double length, double listened) {
 	if (length < COUNT_MIN_LENGTH) {
 		return false;
@@ -75,10 +113,14 @@ bool playcount_play_counts(double length, double listened) {
 
 static void end_play(void) {
 	if (play.file[0]) {
+		stats_flush(true);
 		play.file[0] = '\0';
 		play.generation++;
 	}
 	play.was_playing = false;
+	play.listened = 0;
+	play.stats_reported = 0;
+	play.stats_day[0] = '\0';
 }
 
 static void start_play(const char *file, double position, bool skip, double t) {
@@ -95,6 +137,9 @@ static void start_play(const char *file, double position, bool skip, double t) {
 	play.real_start = now >= CLOCK_VALID_AFTER ? now : 0;
 	play.duration = 0;
 	play.artist[0] = play.title[0] = play.album[0] = '\0';
+	play.stats_reported = 0;
+	play.stats_day[0] = '\0';
+	play.stats_session = library_stats_session();
 }
 
 // The tags can come in after the file has started; they are taken once, when
@@ -127,7 +172,18 @@ static void tick_cb(lv_timer_t *timer) {
 	bool again = same && position < AGAIN_NEAR_START_SECS && position + AGAIN_BACK_SECS < play.last_position;
 
 	if (playing && file[0] && (!same || again)) {
+		if (play.file[0]) {
+			stats_flush(true);
+		}
 		start_play(file, position, skip, t);
+		libraryradio_note_track(file);
+		libraryradio_maybe_topup();
+		{
+			char next[512];
+			if (playlist_peek_auto(next, sizeof(next)) && next[0]) {
+				waveform_prefetch(next);
+			}
+		}
 	} else if (!same) {
 		end_play();
 	} else {
@@ -140,6 +196,9 @@ static void tick_cb(lv_timer_t *timer) {
 		play.was_playing = playing;
 		play.last_tick = t;
 		play.last_position = position;
+		if (play.file[0]) {
+			stats_flush(false);
+		}
 	}
 
 	bool live = play.file[0] != '\0';

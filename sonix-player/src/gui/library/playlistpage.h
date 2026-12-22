@@ -17,6 +17,11 @@ void playlistpage_init(gui_config_t *cfg);
 // Browse: the playlists themselves.
 void playlistpage_open(void);
 
+// Pick a playlist whose tracks will be added to Favourites.
+void playlistpage_pick_favorites(void);
+// Import favourites from an .m3u/.m3u8 file path.
+bool playlistpage_import_favorites_from_m3u(const char *m3u_path);
+
 // Pick: choose (or create) the playlist `track_path` is added to.
 void playlistpage_add_track(const char *track_path);
 

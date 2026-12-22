@@ -86,6 +86,7 @@ static bool screen_on = true;
 
 // What the interface last asked for, what the worker is doing, and the answer.
 static char wanted[1024];	 // the track on screen
+static char prefetch_path[1024]; // next track to warm cache (best-effort)
 static char computing[1024]; // what the worker picked up
 static char have_path[1024]; // what `have_bars` belongs to
 static uint8_t have_bars[WAVEFORM_BARS];
@@ -289,6 +290,10 @@ typedef enum {
 static bool still_wanted(const char *path) {
 	pthread_mutex_lock(&lock);
 	bool same = strcmp(wanted, path) == 0;
+	/* allow prefetch to run when current wanted is already satisfied */
+	if (!same && prefetch_path[0] && strcmp(prefetch_path, path) == 0) {
+		same = (wanted[0] == '\0' || strcmp(wanted, have_path) == 0);
+	}
 	pthread_mutex_unlock(&lock);
 	return same;
 }
@@ -480,21 +485,91 @@ static wave_build_t build(const char *path, uint8_t *bars) {
 	memset(power, 0, sizeof(power));
 	memset(counted, 0, sizeof(counted));
 
-	// Where the current column ends, rather than which column each frame is in.
-	//
-	// The obvious way to write this loop is `at * WAVEFORM_BARS / total` per
-	// frame, and that is a 64-bit division for every sample of the track: some
-	// ten million of them on a four-minute album track, on a core that has no
-	// 64-bit divide and calls a library routine for each one. There are
-	// forty-eight columns, so there are forty-seven moments in the whole track
-	// when the answer changes -- so the boundary is worked out at those moments
-	// and the rest of the time the loop only compares.
+	// Fast path: sample a small window per column by seeking. Much faster than
+	// decoding the whole file (important on device). Falls back to full scan if
+	// seeking fails.
+	wave_build_t result = WAVE_BUILD_OK;
+	bool sampled = false;
 	uint64_t done = 0;
+	{
+		/* try seek-sampled pass */
+		bool seek_ok = true;
+		for (int col = 0; col < WAVEFORM_BARS && seek_ok; col++) {
+			if (!still_wanted(path)) {
+				result = WAVE_BUILD_CANCELLED;
+				seek_ok = false;
+				break;
+			}
+			uint64_t col_start = ((uint64_t)col * total) / WAVEFORM_BARS;
+			uint64_t col_end = ((uint64_t)(col + 1) * total) / WAVEFORM_BARS;
+			uint64_t col_frames = col_end > col_start ? (col_end - col_start) : 1;
+			uint64_t want = col_frames;
+			if (want > 8192) want = 8192; /* enough for a stable average */
+			if (decoder_seek_to_frame(dec, col_start) != 0) { seek_ok = false; break; }
+
+			uint64_t got_total = 0;
+			while (got_total < want) {
+				uint64_t need = want - got_total;
+				if (need > CHUNK_FRAMES) need = CHUNK_FRAMES;
+				uint64_t got = decoder_read_pcm_frames_s16(dec, (size_t)need, buffer);
+				if (got == 0) break;
+				uint32_t frames = (uint32_t)got;
+				uint64_t sum = 0;
+				if (channels == 2) {
+					const short *q = buffer;
+					const short *end = q + (size_t)frames * 2u;
+					while (q < end) {
+						int32_t l = q[0], r = q[1];
+						sum += (uint64_t)(uint32_t)(l * l) + (uint32_t)(r * r);
+						q += 2;
+					}
+					counted[col] += frames * 2u;
+				} else if (channels == 1) {
+					const short *q = buffer;
+					const short *end = q + frames;
+					while (q < end) { int32_t v = *q++; sum += (uint32_t)(v * v); }
+					counted[col] += frames;
+				} else {
+					const short *q = buffer;
+					for (uint32_t f = 0; f < frames; f++) {
+						for (int c = 0; c < channels; c++) { int32_t v = *q++; sum += (uint32_t)(v * v); }
+					}
+					counted[col] += frames * (uint32_t)channels;
+				}
+				power[col] += sum;
+				got_total += got;
+			}
+			if (col + 1 < WAVEFORM_BARS) publish_partial(path, power, counted, col + 1);
+		}
+		if (seek_ok && result == WAVE_BUILD_OK) {
+			sampled = true;
+			done = total;
+		} else if (result == WAVE_BUILD_CANCELLED) {
+			/* cancelled */
+		} else {
+			/* seek failed: fall back to full sequential decode from start */
+			memset(power, 0, sizeof(power));
+			memset(counted, 0, sizeof(counted));
+			if (decoder_seek_to_frame(dec, 0) != 0) {
+				decoder_close(dec);
+				dec = decoder_open(path, format);
+				if (!dec) {
+					free(buffer);
+					return WAVE_BUILD_UNAVAILABLE;
+				}
+			}
+			drop_open(&drop, dec);
+			sampled = false;
+		}
+	}
+
+	if (!sampled && result == WAVE_BUILD_OK) {
+	// Where the current column ends, rather than which column each frame is in.
+	done = 0;
 	int column = 0;
 	uint64_t next_edge = (total + WAVEFORM_BARS - 1) / WAVEFORM_BARS;
 	int published = 0; // columns already handed to the page
 
-	wave_build_t result = WAVE_BUILD_OK;
 	while (done < total) {
 		// A track starting, or a PCM opening, stops the read where it is: it
 		// starts over once things are quiet again. See WAVE_QUIET_MS.
@@ -584,6 +659,7 @@ static wave_build_t build(const char *path, uint8_t *bars) {
 			publish_partial(path, power, counted, published);
 		}
 	}
+	}
 
 	free(buffer);
 	drop_close(&drop, result == WAVE_BUILD_OK ? 1.0 : (double)done / (double)total);
@@ -602,12 +678,25 @@ static void *worker_main(void *arg) {
 
 	for (;;) {
 		char path[sizeof(wanted)];
+		bool is_prefetch = false;
 
 		pthread_mutex_lock(&lock);
-		while (!wanted[0] || strcmp(wanted, have_path) == 0) {
+		while (1) {
+			bool want_need = wanted[0] && strcmp(wanted, have_path) != 0;
+			bool prefetch_need = prefetch_path[0] && strcmp(prefetch_path, have_path) != 0 && strcmp(prefetch_path, wanted) != 0;
+			if (want_need) {
+				snprintf(path, sizeof(path), "%s", wanted);
+				is_prefetch = false;
+				break;
+			}
+			if (prefetch_need) {
+				/* warm next track into cache when idle */
+				snprintf(path, sizeof(path), "%s", prefetch_path);
+				is_prefetch = true;
+				break;
+			}
 			pthread_cond_wait(&wake, &lock);
 		}
-		snprintf(path, sizeof(path), "%s", wanted);
 		snprintf(computing, sizeof(computing), "%s", path);
 		pthread_mutex_unlock(&lock);
 
@@ -623,7 +712,7 @@ static void *worker_main(void *arg) {
 			outcome = WAVE_BUILD_OK;
 			hot_store(key, bars);
 			fprintf(stderr, "waveform: '%s' was already worked out\n", path);
-		} else if (!wait_for_quiet(path)) {
+		} else if (!is_prefetch && !wait_for_quiet(path)) {
 			outcome = WAVE_BUILD_CANCELLED;
 		} else {
 			long began = now_ms();
@@ -631,7 +720,7 @@ static void *worker_main(void *arg) {
 			if (outcome == WAVE_BUILD_OK) {
 				cache_store(key, bars);
 				hot_store(key, bars);
-				fprintf(stderr, "waveform: '%s' worked out in %ld ms\n", path, now_ms() - began);
+				fprintf(stderr, "waveform: '%s' %s in %ld ms\n", path, is_prefetch ? "prefetched" : "worked out", now_ms() - began);
 			} else if (outcome == WAVE_BUILD_UNAVAILABLE) {
 				fprintf(stderr, "waveform: nothing to draw for '%s'\n", path);
 			}
@@ -651,6 +740,9 @@ static void *worker_main(void *arg) {
 				memset(have_bars, 0, WAVEFORM_BARS);
 				have_answer = false;
 			}
+		}
+		if (is_prefetch && outcome != WAVE_BUILD_CANCELLED && strcmp(prefetch_path, path) == 0) {
+			prefetch_path[0] = '\0'; /* warmed (or settled unavailable) */
 		}
 		// A cancelled job writes nothing at all -- not even the path. The wait
 		// at the top of this loop only sleeps while the wanted track already
@@ -729,6 +821,18 @@ int waveform_get(const char *path, uint8_t *out) {
 	pthread_mutex_unlock(&lock);
 
 	return ready;
+}
+
+void waveform_prefetch(const char *path) {
+	if (!path || !path[0]) return;
+	pthread_mutex_lock(&lock);
+	if (strcmp(have_path, path) == 0 || strcmp(wanted, path) == 0 || strcmp(prefetch_path, path) == 0) {
+		pthread_mutex_unlock(&lock);
+		return;
+	}
+	snprintf(prefetch_path, sizeof(prefetch_path), "%s", path);
+	pthread_cond_signal(&wake);
+	pthread_mutex_unlock(&lock);
 }
 
 bool waveform_pending(const char *path) {

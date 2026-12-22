@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <strings.h>
 
 #include "src/gui/shell/gui.h"
@@ -46,6 +47,7 @@ static lv_obj_t *title_label;
 
 // Picker mode: the track waiting for a playlist to be chosen.
 static bool picking;
+static bool picking_favorites;
 static char pending_track[512];
 
 // Service track id of the pending track, zero for a local file. It decides
@@ -308,6 +310,25 @@ static void row_clicked_cb(lv_event_t *e) {
 
 	const char *name = lv_event_get_user_data(e);
 	if (!name) {
+		return;
+	}
+
+	if (picking_favorites) {
+		char **paths = NULL, **titles = NULL, **artists = NULL;
+		int n = playlists_load(name, &paths, &titles, &artists);
+		int added = 0;
+		for (int i = 0; i < n; i++) {
+			if (paths && paths[i] && paths[i][0]) {
+				library_fav_add(paths[i], titles ? titles[i] : NULL, artists ? artists[i] : NULL);
+				added++;
+			}
+		}
+		playlists_free_list(paths, n);
+		playlists_free_list(titles, n);
+		playlists_free_list(artists, n);
+		if (added > 0) toast_success("playlist_track_added");
+		else gui_notify_popup("playlist_import_nothing_usable");
+		back_btn_cb(NULL);
 		return;
 	}
 
@@ -1334,6 +1355,7 @@ static void rebuild_rows(void) {
 
 void playlistpage_open(void) {
 	picking = false;
+	picking_favorites = false;
 	pending_track[0] = '\0';
 	pending_many_free();
 	pending_qobuz_id = 0;
@@ -1351,6 +1373,7 @@ void playlistpage_add_track(const char *track_path) {
 		return;
 	}
 	picking = true;
+	picking_favorites = false;
 	pending_many_free();
 	snprintf(pending_track, sizeof(pending_track), "%s", track_path);
 	pending_qobuz_id = qobuzcache_track_id(track_path);
@@ -1366,6 +1389,61 @@ void playlistpage_add_track(const char *track_path) {
 	// While the page is choosing where a track goes it is not somewhere to
 	// import from: the corner button would open a dialog over a half-finished
 	// action.
+	lv_obj_set_hidden(import_btn, true);
+	rebuild_rows();
+	switch_screen(playlistpage_screen);
+}
+
+static void trim_line(char *s) {
+	if (!s) return;
+	size_t n = strlen(s);
+	while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) s[--n] = '\0';
+	size_t i = 0;
+	while (s[i] == ' ' || s[i] == '\t') i++;
+	if (i > 0) memmove(s, s + i, strlen(s + i) + 1);
+}
+
+bool playlistpage_import_favorites_from_m3u(const char *m3u_path) {
+	if (!m3u_path || !m3u_path[0]) return false;
+	FILE *fp = fopen(m3u_path, "r");
+	if (!fp) return false;
+	char dir[512] = "";
+	snprintf(dir, sizeof(dir), "%s", m3u_path);
+	char *slash = strrchr(dir, '/');
+	if (slash) *slash = '\0'; else dir[0] = '\0';
+
+	char line[1024];
+	int added = 0;
+	while (fgets(line, sizeof(line), fp)) {
+		trim_line(line);
+		if (!line[0] || line[0] == '#') continue;
+		char path[1024];
+		if (line[0] == '/') {
+			snprintf(path, sizeof(path), "%s", line);
+		} else {
+			snprintf(path, sizeof(path), "%s/%s", dir, line);
+		}
+		/* only add if it looks like an existing file path */
+		if (access(path, F_OK) != 0) continue;
+		library_fav_add(path, NULL, NULL);
+		added++;
+	}
+	fclose(fp);
+	if (added > 0) toast_success("playlist_track_added");
+	else gui_notify_popup("playlist_import_nothing_usable");
+	return added > 0;
+}
+
+void playlistpage_pick_favorites(void) {
+	picking = false;
+	picking_favorites = true;
+	pending_track[0] = '\0';
+	pending_many_free();
+	pending_qobuz_id = 0;
+	pending_tidal_id = 0;
+	lv_label_set_text(title_label, tr("Import to favourites"));
+	name_layer_hide();
+	import_layer_hide();
 	lv_obj_set_hidden(import_btn, true);
 	rebuild_rows();
 	switch_screen(playlistpage_screen);
@@ -1390,6 +1468,7 @@ void playlistpage_add_tracks(const char *const *paths, int count) {
 	}
 
 	picking = true;
+	picking_favorites = false;
 	pending_track[0] = '\0';
 	pending_qobuz_id = 0;
 	pending_tidal_id = 0;

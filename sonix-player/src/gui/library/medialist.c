@@ -19,6 +19,7 @@
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/library/libraryscan.h"
 #include "src/gui/library/playlistpage.h"
+#include "src/gui/library/browser.h"
 #include "src/gui/shell/popover.h"
 #include "src/gui/shell/pulldown.h"
 #include "src/gui/shell/settingsrow.h"
@@ -26,6 +27,9 @@
 #include "src/system/core/config.h"
 #include "src/system/core/utils.h"
 #include "src/system/playback/device_state.h"
+#include "src/system/library/libraryradio.h"
+#include "src/gui/library/playlistpage.h"
+#include "src/gui/library/browser.h"
 #include "src/system/core/lang.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/device/power.h"
@@ -236,6 +240,9 @@ typedef struct {
 	lv_obj_t *play_btn;	   // the circle-play corner button
 	lv_obj_t *play_menu;   // and the card it opens, one per screen
 	lv_obj_t *play_menu_random_album; // ...whose "albums in random order" row comes and goes
+	lv_obj_t *play_menu_shuffle_row;  // hidden for whole-library All Tracks (Radio tile owns that)
+	lv_obj_t *play_menu_import_fav_row; // favorites view only
+	lv_obj_t *play_menu_import_fav_file_row; // favorites view only
 	lv_obj_t *sort_btn;	   // A-Z / Z-A
 	lv_obj_t *sort_icon;
 	lv_obj_t *album_btn;   // tracks screen only: group an artist's tracks by album
@@ -3408,6 +3415,7 @@ static void play_artist(panel_t *p, bool shuffled) {
 	if (!p) {
 		return;
 	}
+	libraryradio_stop();
 
 	// Mode first: with shuffle already on, the queue deals its random order as
 	// it is loaded, so it comes out shuffled in one step. Which of the two
@@ -3548,6 +3556,22 @@ static lv_obj_t *play_menu_row(lv_obj_t *parent, const char *text, lv_event_cb_t
 	return row;
 }
 
+static void play_menu_import_fav_cb(lv_event_t *e) {
+	(void)e;
+	panel_t *p = play_menu_panel;
+	play_menu_hide();
+	if (!p || p->kind != LIBRARY_LIST_FAVOURITES) return;
+	playlistpage_pick_favorites();
+}
+
+static void play_menu_import_fav_file_cb(lv_event_t *e) {
+	(void)e;
+	panel_t *p = play_menu_panel;
+	play_menu_hide();
+	if (!p || p->kind != LIBRARY_LIST_FAVOURITES) return;
+	browser_pick_favorites_m3u();
+}
+
 // Built once, on the artist-records screen, and shown and hidden from there.
 static void play_menu_build(panel_t *p) {
 	p->play_menu = lv_obj_create(p->screen);
@@ -3574,10 +3598,12 @@ static void play_menu_build(panel_t *p) {
 	lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
 	lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-	play_menu_row(card, "medialist_play_in_random_order", play_menu_shuffle_cb);
+	p->play_menu_shuffle_row = play_menu_row(card, "medialist_play_in_random_order", play_menu_shuffle_cb);
 	play_menu_row(card, "medialist_play_in_sequence", play_menu_sequence_cb);
 	p->play_menu_random_album = play_menu_row(card, "medialist_play_albums_in_random_order", play_menu_random_album_cb);
 	play_menu_row(card, "medialist_queue_random_track", play_menu_random_track_cb);
+	p->play_menu_import_fav_row = play_menu_row(card, "Import from playlist", play_menu_import_fav_cb);
+	p->play_menu_import_fav_file_row = play_menu_row(card, "Import from .m3u file", play_menu_import_fav_file_cb);
 }
 
 static void play_menu_clicked_cb(lv_event_t *e) {
@@ -3594,6 +3620,11 @@ static void play_menu_clicked_cb(lv_event_t *e) {
 	bool random_albums = p->kind == LIBRARY_LIST_ALBUMS && !p->from_paths && p->count >= 2 &&
 						 device_state_album_chaining();
 	lv_obj_set_hidden(p->play_menu_random_album, !random_albums);
+	/* Whole-library shuffle lives on the Radio tile now. */
+	bool whole_library = p->kind == LIBRARY_LIST_TRACKS && p->filter == LIBRARY_FILTER_NONE && !p->from_paths;
+	lv_obj_set_hidden(p->play_menu_shuffle_row, whole_library);
+	if (p->play_menu_import_fav_row) lv_obj_set_hidden(p->play_menu_import_fav_row, p->kind != LIBRARY_LIST_FAVOURITES);
+	if (p->play_menu_import_fav_file_row) lv_obj_set_hidden(p->play_menu_import_fav_file_row, p->kind != LIBRARY_LIST_FAVOURITES);
 	play_menu_panel = p;
 	lv_obj_set_hidden(p->play_menu, false);
 	lv_obj_move_foreground(p->play_menu);

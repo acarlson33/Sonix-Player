@@ -45,6 +45,7 @@ struct config_store {
 	config_entry_t *entries;
 	int capacity;
 	int count;
+	int last_hit;
 	char path[512];
 	bool dirty;
 	const char *name; // what the log calls it
@@ -53,8 +54,8 @@ struct config_store {
 static config_entry_t main_entries[CONFIG_MAX_ENTRIES];
 static config_entry_t ebook_entries[EBOOK_MAX_ENTRIES];
 
-static config_store_t g_main = {main_entries, CONFIG_MAX_ENTRIES, 0, "", false, "config"};
-static config_store_t g_ebook = {ebook_entries, EBOOK_MAX_ENTRIES, 0, "", false, "ebook config"};
+static config_store_t g_main = {main_entries, CONFIG_MAX_ENTRIES, 0, -1, "", false, "config"};
+static config_store_t g_ebook = {ebook_entries, EBOOK_MAX_ENTRIES, 0, -1, "", false, "ebook config"};
 
 config_store_t *config_main_store(void) { return &g_main; }
 config_store_t *config_ebook_store(void) { return &g_ebook; }
@@ -86,8 +87,14 @@ static config_entry_t *find(config_store_t *store, const char *section, const ch
 	if (!store || !section || !key) {
 		return NULL;
 	}
-	for (int i = 0; i < store->count; i++) {
+	int i = store->last_hit;
+	if (i >= 0 && i < store->count && strcmp(store->entries[i].section, section) == 0 &&
+		strcmp(store->entries[i].key, key) == 0) {
+		return &store->entries[i];
+	}
+	for (i = 0; i < store->count; i++) {
 		if (strcmp(store->entries[i].section, section) == 0 && strcmp(store->entries[i].key, key) == 0) {
+			store->last_hit = i;
 			return &store->entries[i];
 		}
 	}
@@ -99,6 +106,7 @@ bool config_store_init(config_store_t *store, const char *path) {
 		return false;
 	}
 	store->count = 0;
+	store->last_hit = -1;
 	store->dirty = false;
 	store->path[0] = '\0';
 
@@ -196,10 +204,12 @@ void config_store_set(config_store_t *store, const char *section, const char *ke
 		return;
 	}
 
-	entry = &store->entries[store->count++];
+	entry = &store->entries[store->count];
 	snprintf(entry->section, sizeof(entry->section), "%s", section);
 	snprintf(entry->key, sizeof(entry->key), "%s", key);
 	snprintf(entry->value, sizeof(entry->value), "%s", value);
+	store->last_hit = store->count;
+	store->count++;
 	store->dirty = true;
 }
 
@@ -270,6 +280,7 @@ int config_store_move_section(config_store_t *from, config_store_t *to, const ch
 	}
 	if (moved) {
 		from->count = kept;
+		from->last_hit = -1;
 		from->dirty = true;
 	}
 	return moved;

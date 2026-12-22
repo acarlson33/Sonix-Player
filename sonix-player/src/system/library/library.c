@@ -1,5 +1,6 @@
 #include "library.h"
 
+#include "listeningstats.h"
 #include "src/system/library/audiobookdb.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/streaming/podcastdl.h"
@@ -93,6 +94,12 @@ static const char *const SCHEMA[] = {
 	// rule Last.fm counts a play by, and when last. Keyed by path and kept apart
 	// from MEDIA_TABLE like the favourites, so a rescan does not forget it.
 	"CREATE TABLE IF NOT EXISTS PLAY_COUNTS(path TEXT PRIMARY KEY, plays INT NOT NULL, last_played INT)",
+
+	// Daily listening aggregates (Stats page). Keyed by path+day so old rows
+	// survive rescans and removed files still contribute to history.
+	"CREATE TABLE IF NOT EXISTS LISTENING_DAYS(path TEXT COLLATE NOCASE, day TEXT, name TEXT, artist TEXT,"
+	" album TEXT, album_value TEXT, album_artist TEXT, seconds REAL NOT NULL DEFAULT 0,"
+	" plays INT NOT NULL DEFAULT 0, PRIMARY KEY(path, day))",
 
 	// Also local: every track the queue has played, one row each time, in the
 	// order it happened (the queue page's History). The title and artist are
@@ -348,6 +355,8 @@ typedef enum {
 } gen_domain_t;
 
 static unsigned generation[GEN_COUNT] = {1, 1, 1};
+static unsigned stats_session = 1;
+static unsigned stats_revision = 0;
 
 static gen_domain_t domain_of(library_list_t kind) {
 	switch (kind) {
@@ -2556,11 +2565,47 @@ bool library_fav_toggle(const char *path, const char *name, const char *artist) 
 	return now_favourite;
 }
 
+bool library_fav_add(const char *path, const char *name, const char *artist) {
+	if (!path || !path[0]) return false;
+	if (library_fav_contains(path)) return true;
+	return library_fav_toggle(path, name, artist);
+}
+
+int library_play_count_for_path(const char *path) {
+	if (!path || !path[0]) return 0;
+	int plays = 0;
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db, "SELECT plays FROM PLAY_COUNTS WHERE path=?1 LIMIT 1", -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(stmt) == SQLITE_ROW) plays = sqlite3_column_int(stmt, 0);
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+	return plays > 0 ? plays : 0;
+}
+
+bool library_is_favorite_path(const char *path) {
+	if (!path || !path[0]) return false;
+	bool fav = false;
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db, "SELECT 1 FROM FAVOURITES WHERE path=?1 LIMIT 1", -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+		fav = sqlite3_step(stmt) == SQLITE_ROW;
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+	return fav;
+}
+
 void library_note_play(const char *path) {
 	if (!path || !path[0]) {
 		return;
 	}
+	unsigned session = 0;
 	pthread_mutex_lock(&db_lock);
+	session = stats_session;
 	sqlite3_stmt *stmt = NULL;
 	// An upsert and not INSERT OR REPLACE: the row keeps its row id, so an open
 	// list of the most played -- and a queue built on one -- is not left
@@ -2585,6 +2630,14 @@ void library_note_play(const char *path) {
 		sqlite3_finalize(stmt);
 	}
 	pthread_mutex_unlock(&db_lock);
+
+	/* Minimal stats plumbing: record play event (seconds tracked elsewhere later). */
+	char day[11] = "";
+	time_t now = time(NULL);
+	struct tm tm_now;
+	localtime_r(&now, &tm_now);
+	strftime(day, sizeof(day), "%Y-%m-%d", &tm_now);
+	library_stats_record(session, path, day, 0.0, 1);
 }
 
 void library_history_add(const char *path, const char *name, const char *artist, long long played_at) {
@@ -3490,7 +3543,9 @@ int library_index_window(const library_index_t *ix, int offset, int count, libra
 	sqlite3_stmt *stmt = NULL;
 	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
 		for (int i = 0; i < count; i++) {
-			sqlite3_reset(stmt);
+			if (i > 0) {
+				sqlite3_reset(stmt);
+			}
 			sqlite3_bind_int64(stmt, 1, ix->rows[row_slot(ix, offset + i)]);
 			if (sqlite3_step(stmt) != SQLITE_ROW) {
 				// The row went while the window was being read. The window is
@@ -8482,4 +8537,226 @@ int library_search(const char *query, int per_category, library_search_cb_t cb, 
 	}
 	pthread_mutex_unlock(&db_lock);
 	return total;
+}
+
+// ---------------------------------------------------------------------------
+// Listening statistics (minimal plumbing for Stats page)
+// ---------------------------------------------------------------------------
+unsigned library_stats_session(void) {
+	pthread_mutex_lock(&db_lock);
+	unsigned value = stats_session;
+	pthread_mutex_unlock(&db_lock);
+	return value;
+}
+
+unsigned library_stats_revision(void) {
+	pthread_mutex_lock(&db_lock);
+	unsigned value = stats_revision + stats_session + generation[GEN_MEDIA];
+	pthread_mutex_unlock(&db_lock);
+	return value;
+}
+
+void library_stats_record(unsigned session, const char *path, const char *day, double seconds, int plays) {
+	if (!path || !path[0] || !day || (strlen(day) != 10 && day[0]) || seconds < 0 || plays < 0)
+		return;
+	if (seconds == 0 && plays == 0)
+		return;
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	if (db && session == stats_session &&
+	    sqlite3_prepare_v2(
+	        db,
+	        "INSERT INTO LISTENING_DAYS(path,day,name,artist,album,album_value,album_artist,seconds,plays)"
+	        " SELECT ?1,?2,name,artist,album,COALESCE(album,''),COALESCE(NULLIF(album_artist,''),artist),?3,?4"
+	        " FROM MEDIA_TABLE WHERE path=?1 LIMIT 1"
+	        " ON CONFLICT(path,day) DO UPDATE SET "
+	        "seconds=seconds+excluded.seconds,plays=plays+excluded.plays,"
+	        " name=excluded.name,artist=excluded.artist,album=excluded.album,album_value=excluded.album_value,album_artist=excluded.album_artist",
+	        -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(stmt, 2, day, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_double(stmt, 3, seconds);
+		sqlite3_bind_int(stmt, 4, plays);
+		if (sqlite3_step(stmt) != SQLITE_DONE)
+			fprintf(stderr, "stats: could not save listening time: %s\n", sqlite3_errmsg(db));
+		else if (sqlite3_changes(db) > 0)
+			stats_revision++;
+	}
+	sqlite3_finalize(stmt);
+	pthread_mutex_unlock(&db_lock);
+}
+
+static void stats_day(struct tm *date, char out[11]) {
+	date->tm_isdst = -1;
+	mktime(date);
+	strftime(out, 11, "%Y-%m-%d", date);
+}
+
+static void stats_dates(stats_period_t period, time_t now, listening_stats_t *out) {
+	struct tm date;
+	localtime_r(&now, &date);
+	date.tm_hour = 12;
+	date.tm_min = date.tm_sec = 0;
+	if (period == STATS_WEEK)
+		date.tm_mday -= (date.tm_wday + 6) % 7;
+	if (period == STATS_MONTH)
+		date.tm_mday = 1;
+	if (period == STATS_YEAR) {
+		date.tm_mon = 0;
+		date.tm_mday = 1;
+	}
+	if (period == STATS_ALL)
+		date.tm_mday -= 6;
+	char day[11];
+	stats_day(&date, day);
+	if (period != STATS_ALL)
+		snprintf(out->from, sizeof(out->from), "%s", day);
+	int month = date.tm_mon;
+	for (int i = 0; i < LISTENING_STATS_BUCKETS; i++) {
+		stats_day(&date, day);
+		if ((period == STATS_MONTH && date.tm_mon != month) || (period == STATS_YEAR && i == 12) ||
+		    ((period == STATS_WEEK || period == STATS_ALL) && i == 7))
+			break;
+		snprintf(out->bucket_keys[i], 11, "%s", day);
+		if (period == STATS_YEAR) {
+			if (i == 0)
+				out->year_first_weekday = date.tm_wday;
+			out->year_month_start[i] = date.tm_yday;
+			out->bucket_keys[i][7] = '\0';
+		}
+		out->bucket_count++;
+		if (period == STATS_YEAR)
+			date.tm_mon++;
+		else
+			date.tm_mday++;
+	}
+	stats_day(&date, day);
+	if (period == STATS_YEAR)
+		out->year_day_count = out->year_month_start[11] + 31;
+	if (period != STATS_ALL)
+		snprintf(out->until, sizeof(out->until), "%s", day);
+}
+
+static void stats_bind(sqlite3_stmt *s, const listening_stats_t *out) {
+	sqlite3_bind_text(s, 1, out->from, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(s, 2, out->until, -1, SQLITE_TRANSIENT);
+}
+static void stats_copy(sqlite3_stmt *s, int col, char *out, size_t size) {
+	const char *text = (const char *)sqlite3_column_text(s, col);
+	snprintf(out, size, "%s", text ? text : "");
+}
+
+void library_stats_read(stats_period_t period, time_t now, listening_stats_t *out) {
+	memset(out, 0, sizeof(*out));
+	if (period < STATS_WEEK || period > STATS_ALL)
+		period = STATS_WEEK;
+	out->period = period;
+	stats_dates(period, now, out);
+	pthread_mutex_lock(&db_lock);
+	out->session = stats_session;
+	if (!db) {
+		pthread_mutex_unlock(&db_lock);
+		return;
+	}
+	out->available = true;
+	sqlite3_stmt *s = NULL;
+	char sql[1024];
+	if (period == STATS_ALL) {
+		snprintf(sql, sizeof(sql), "SELECT COALESCE(SUM(seconds),0),COALESCE(SUM(plays),0) FROM LISTENING_DAYS");
+	} else {
+		snprintf(sql, sizeof(sql), "SELECT COALESCE(SUM(seconds),0),COALESCE(SUM(plays),0) FROM LISTENING_DAYS WHERE day>=?1 AND day<?2");
+	}
+	if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK) {
+		if (period != STATS_ALL) stats_bind(s, out);
+		if (sqlite3_step(s) == SQLITE_ROW) {
+			out->seconds = sqlite3_column_double(s, 0);
+			out->plays = sqlite3_column_int64(s, 1);
+		}
+	}
+	sqlite3_finalize(s);
+	s = NULL;
+	/* lifetime plays should include legacy PLAY_COUNTS */
+	if (period == STATS_ALL && sqlite3_prepare_v2(db, "SELECT COALESCE(SUM(plays),0) FROM PLAY_COUNTS", -1, &s, NULL) == SQLITE_OK) {
+		if (sqlite3_step(s) == SQLITE_ROW) out->plays = sqlite3_column_int64(s, 0);
+	}
+	sqlite3_finalize(s);
+	s = NULL;
+	const char *bucket = period == STATS_YEAR ? "substr(day,1,7)" : "day";
+	snprintf(sql, sizeof(sql), "SELECT %s,SUM(seconds) FROM LISTENING_DAYS WHERE day>=?1 AND day%s?2 GROUP BY 1",
+			 bucket, period == STATS_ALL ? "<=" : "<");
+	if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(s, 1, out->bucket_keys[0], -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(s, 2, period == STATS_ALL ? out->bucket_keys[out->bucket_count - 1] : out->until, -1, SQLITE_TRANSIENT);
+		while (sqlite3_step(s) == SQLITE_ROW) {
+			const char *key = (const char *)sqlite3_column_text(s, 0);
+			for (int i = 0; i < out->bucket_count; i++)
+				if (key && !strcmp(key, out->bucket_keys[i]))
+					out->daily_seconds[i] = sqlite3_column_double(s, 1);
+		}
+	}
+	sqlite3_finalize(s);
+	s = NULL;
+	if (period == STATS_YEAR) {
+		snprintf(sql, sizeof(sql), "SELECT CAST(strftime('%%j',day) AS INTEGER), SUM(plays) FROM LISTENING_DAYS WHERE day>=?1 AND day<?2 GROUP BY day");
+		if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK) {
+			stats_bind(s, out);
+			while (sqlite3_step(s) == SQLITE_ROW) {
+				int dayn = sqlite3_column_int(s, 0) - 1;
+				if (dayn >= 0 && dayn < out->year_day_count)
+					out->year_daily_plays[dayn] = sqlite3_column_int64(s, 1);
+			}
+		}
+		sqlite3_finalize(s);
+		s = NULL;
+	}
+
+	/* top artists/albums/tracks (minimal, from LISTENING_DAYS; all-time falls back to PLAY_COUNTS for tracks) */
+	const char *where = (period == STATS_ALL) ? "1=1" : "day>=?1 AND day<?2";
+	/* artists */
+	snprintf(sql, sizeof(sql),
+		"SELECT COALESCE(NULLIF(artist,''),'Unknown artist') a, '', '', '', SUM(plays) p, SUM(seconds) s, COUNT(DISTINCT path) t"
+		" FROM LISTENING_DAYS WHERE %s GROUP BY lower(a) ORDER BY s DESC, p DESC LIMIT %d", where, LISTENING_STATS_TOP);
+	if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK) {
+		if (period != STATS_ALL) stats_bind(s, out);
+		while (out->counts[STATS_ARTISTS] < LISTENING_STATS_TOP && sqlite3_step(s) == SQLITE_ROW) {
+			stats_rank_t *r = &out->ranks[STATS_ARTISTS][out->counts[STATS_ARTISTS]++];
+			stats_copy(s,0,r->artist,sizeof(r->artist)); memcpy(r->title, r->artist, sizeof(r->title)); r->title[sizeof(r->title)-1]='\0';
+			stats_copy(s,3,r->value,sizeof(r->value)); stats_copy(s,4,r->path,sizeof(r->path));
+			r->plays = sqlite3_column_int64(s,4); r->tracks = sqlite3_column_int(s,6);
+		}
+	}
+	sqlite3_finalize(s); s=NULL;
+	/* albums */
+	snprintf(sql, sizeof(sql),
+		"SELECT COALESCE(NULLIF(album,''),'Unknown album') al, COALESCE(NULLIF(album_artist,''),'' ) ar, COALESCE(NULLIF(album_value,''),COALESCE(NULLIF(album,''),'')) av, '', SUM(plays) p, SUM(seconds) s, COUNT(DISTINCT path) t"
+		" FROM LISTENING_DAYS WHERE %s GROUP BY lower(al), lower(ar), lower(av) ORDER BY s DESC, p DESC LIMIT %d", where, LISTENING_STATS_TOP);
+	if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK) {
+		if (period != STATS_ALL) stats_bind(s, out);
+		while (out->counts[STATS_ALBUMS] < LISTENING_STATS_TOP && sqlite3_step(s) == SQLITE_ROW) {
+			stats_rank_t *r = &out->ranks[STATS_ALBUMS][out->counts[STATS_ALBUMS]++];
+			stats_copy(s,0,r->title,sizeof(r->title)); stats_copy(s,1,r->artist,sizeof(r->artist)); stats_copy(s,2,r->value,sizeof(r->value));
+			r->plays = sqlite3_column_int64(s,4); r->tracks = sqlite3_column_int(s,6);
+		}
+	}
+	sqlite3_finalize(s); s=NULL;
+	/* tracks */
+	if (period == STATS_ALL) {
+		snprintf(sql, sizeof(sql),
+			"SELECT COALESCE(NULLIF(m.name,''),p.path) n, COALESCE(m.artist,'') a, '' v, p.path, p.plays, 0, 0"
+			" FROM PLAY_COUNTS p LEFT JOIN MEDIA_TABLE m ON m.path=p.path WHERE p.plays>0 ORDER BY p.plays DESC, p.last_played DESC LIMIT %d", LISTENING_STATS_TOP);
+	} else {
+		snprintf(sql, sizeof(sql),
+			"SELECT COALESCE(NULLIF(name,''),path) n, COALESCE(artist,'') a, '' v, path, SUM(plays) p, SUM(seconds) s, 0"
+			" FROM LISTENING_DAYS WHERE %s GROUP BY path ORDER BY s DESC, p DESC LIMIT %d", where, LISTENING_STATS_TOP);
+	}
+	if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK) {
+		if (period != STATS_ALL) stats_bind(s, out);
+		while (out->counts[STATS_TRACKS] < LISTENING_STATS_TOP && sqlite3_step(s) == SQLITE_ROW) {
+			stats_rank_t *r = &out->ranks[STATS_TRACKS][out->counts[STATS_TRACKS]++];
+			stats_copy(s,0,r->title,sizeof(r->title)); stats_copy(s,1,r->artist,sizeof(r->artist)); stats_copy(s,2,r->value,sizeof(r->value)); stats_copy(s,3,r->path,sizeof(r->path));
+			r->plays = sqlite3_column_int64(s,4);
+		}
+	}
+	sqlite3_finalize(s);
+	pthread_mutex_unlock(&db_lock);
 }

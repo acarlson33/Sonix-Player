@@ -15,6 +15,7 @@
 #include "src/gui/library/medialist.h"
 #include "src/gui/settings/musicsettings.h"
 #include "src/gui/library/playlistpage.h"
+#include "src/gui/library/radiolibrary.h"
 #include "src/gui/library/search.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
@@ -43,6 +44,7 @@ static void open_most_played(void) {
 }
 static void open_browse(void) { switch_screen(browser_screen); }
 static void open_playlists(void) { playlistpage_open(); }
+static void open_radio(void) { radiolibrary_open(); }
 
 static lv_obj_t *tile_grid;
 static gui_config_t *grid_cfg;
@@ -74,6 +76,7 @@ static const struct {
 								{"music_most_played", &icon_menu_most_played, NULL, open_most_played}},
 	[MUSIC_TILE_PLAYLISTS] = {"playlists", {"playlists", &icon_menu_playlist, NULL, open_playlists}},
 	[MUSIC_TILE_BROWSE] = {"browse", {"music_browse", &icon_menu_explorer, NULL, open_browse}},
+	[MUSIC_TILE_RADIO] = {"radio", {"music_radio", &icon_menu_radio, NULL, open_radio}},
 };
 
 static music_tile_t in_use[MUSIC_TILE_COUNT];

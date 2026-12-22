@@ -18,34 +18,28 @@ lv_style_t theme_style_switch_checked; // switch indicator, on state
 lv_style_t theme_style_accent_bg;	   // anything that must follow the accent
 lv_style_t theme_style_slider_track;   // a slider's unfilled part
 
-// GNOME Adwaita (libadwaita) colours, dark variant: window #242424, cards
-// #303030 (white at 8%% over the window), accent blue #3584e4. Secondary text
-// is white at 55%%, flattened against the card colour.
+// Graphite 2-inspired neutrals (from Rekkod mod tokens), adapted to our
+// existing static theme system (no cover-tint palette runtime).
 static theme_palette_t palette_dark = {
-	.screen_bg = LV_COLOR_MAKE(36, 36, 36),
-	.surface = LV_COLOR_MAKE(48, 48, 48),
-	.surface_pressed = LV_COLOR_MAKE(64, 64, 64),
-	.panel = LV_COLOR_MAKE(30, 30, 30),
-	.cover_bg = LV_COLOR_MAKE(30, 30, 30),
-	.text_primary = LV_COLOR_MAKE(255, 255, 255),
-	.text_secondary = LV_COLOR_MAKE(160, 160, 160),
+	.screen_bg = LV_COLOR_MAKE(0x11, 0x15, 0x1A),
+	.surface = LV_COLOR_MAKE(0x1E, 0x25, 0x2D),
+	.surface_pressed = LV_COLOR_MAKE(0x30, 0x3B, 0x46),
+	.panel = LV_COLOR_MAKE(0x16, 0x1B, 0x21),
+	.cover_bg = LV_COLOR_MAKE(0x16, 0x1B, 0x21),
+	.text_primary = LV_COLOR_MAKE(0xF1, 0xF4, 0xF7),
+	.text_secondary = LV_COLOR_MAKE(0xAE, 0xBB, 0xC6),
 	.accent = LV_COLOR_MAKE(53, 132, 228),
 	.dark = true,
 };
 
-// Adwaita light: window #fafafa, cards white, pressed = black at 8%%, text
-// black at 80%%. The accent is the same #3584e4 in both variants.
 static theme_palette_t palette_light = {
-	// The window is pushed further from white than stock Adwaita's #fafafa:
-	// on this panel white cards on a #fafafa window are indistinguishable, so
-	// the window is a light grey and the pressed state a step deeper.
-	.screen_bg = LV_COLOR_MAKE(236, 237, 240),
-	.surface = LV_COLOR_MAKE(255, 255, 255),
-	.surface_pressed = LV_COLOR_MAKE(221, 223, 228),
-	.panel = LV_COLOR_MAKE(255, 255, 255),
-	.cover_bg = LV_COLOR_MAKE(224, 226, 230),
-	.text_primary = LV_COLOR_MAKE(50, 50, 50),
-	.text_secondary = LV_COLOR_MAKE(115, 115, 115),
+	.screen_bg = LV_COLOR_MAKE(0xE5, 0xE9, 0xEC),
+	.surface = LV_COLOR_MAKE(0xF7, 0xF9, 0xFA),
+	.surface_pressed = LV_COLOR_MAKE(0xD4, 0xDD, 0xE3),
+	.panel = LV_COLOR_MAKE(0xF7, 0xF9, 0xFA),
+	.cover_bg = LV_COLOR_MAKE(0xDC, 0xE2, 0xE8),
+	.text_primary = LV_COLOR_MAKE(0x1A, 0x25, 0x2E),
+	.text_secondary = LV_COLOR_MAKE(0x46, 0x56, 0x63),
 	.accent = LV_COLOR_MAKE(53, 132, 228),
 	.dark = false,
 };
@@ -66,15 +60,15 @@ static theme_palette_t tinted;
 
 static theme_palette_t *active = &palette_dark;
 
-// The accent presets, Adwaita's named accents, ordered as requested: blue
-// (the default), then warm to cool -- orange, yellow, green, purple, pink.
+// Accent presets. 0 blue (default), then warm to cool, then gray (Graphite 2).
 static const lv_color_t ACCENT_COLORS[THEME_ACCENT_COUNT] = {
-	LV_COLOR_MAKE(53, 132, 228), // blue (#3584e4, the default)
-	LV_COLOR_MAKE(255, 120, 0),  // orange (#ff7800)
-	LV_COLOR_MAKE(229, 165, 10), // yellow (#e5a50a)
-	LV_COLOR_MAKE(46, 194, 126), // green (#2ec27e)
-	LV_COLOR_MAKE(145, 65, 172), // purple (#9141ac)
-	LV_COLOR_MAKE(213, 97, 153), // pink (#d56199)
+	LV_COLOR_MAKE(53, 132, 228),  // blue (#3584e4, default)
+	LV_COLOR_MAKE(255, 120, 0),	  // orange (#ff7800)
+	LV_COLOR_MAKE(229, 165, 10),  // yellow (#e5a50a)
+	LV_COLOR_MAKE(46, 194, 126),  // green (#2ec27e)
+	LV_COLOR_MAKE(145, 65, 172),  // purple (#9141ac)
+	LV_COLOR_MAKE(213, 97, 153),  // pink (#d56199)
+	LV_COLOR_MAKE(140, 153, 166), // gray/graphite
 };
 static int accent_index;
 
@@ -233,7 +227,7 @@ void theme_init(void) {
 	palette_dark.accent = ACCENT_COLORS[accent_index];
 	palette_light.accent = ACCENT_COLORS[accent_index];
 
-	dynamic_tint = config_get_bool("ui", "dynamic_tint", false);
+	dynamic_tint = config_get_bool("ui", "dynamic_tint", true);
 
 	rebuild_active();
 	apply_palette();

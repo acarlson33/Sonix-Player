@@ -451,6 +451,7 @@ static void switch_tap_cb(lv_event_t *e) {
 		lv_obj_add_state(sw, LV_STATE_CHECKED);
 	}
 	lv_obj_send_event(sw, LV_EVENT_VALUE_CHANGED, NULL);
+	lv_event_stop_bubbling(e); /* don't double-toggle when switch is inside a clickable row */
 }
 
 lv_obj_t *settingsrow_switch(lv_obj_t *parent, lv_event_cb_t cb) {
@@ -490,6 +491,8 @@ lv_obj_t *settingsrow_toggle(lv_obj_t *parent, const char *name, lv_obj_t **swit
 
 	lv_obj_t *toggle = settingsrow_switch(card, cb);
 	lv_obj_align(toggle, LV_ALIGN_RIGHT_MID, 0, 0);
+	/* Android-like: tapping anywhere on the row toggles the switch. */
+	lv_obj_add_event_cb(card, switch_tap_cb, LV_EVENT_CLICKED, toggle);
 
 	if (switch_out) {
 		*switch_out = toggle;

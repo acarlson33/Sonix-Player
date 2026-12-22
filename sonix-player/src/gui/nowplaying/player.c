@@ -335,6 +335,7 @@ static void align_title_with_star(void);
 static lv_obj_t *alt_text_col;	// the two pills, stacked at the foot of the sleeve
 static lv_obj_t *alt_title_pill;
 static lv_obj_t *alt_artist_pill;
+static lv_obj_t *alt_format_pill;
 static lv_obj_t *alt_fav_circle;
 static lv_obj_t *wave_box;
 static lv_obj_t *wave_canvas;
@@ -1210,6 +1211,7 @@ static void paint_alt_tint(void) {
 
 	lv_obj_set_style_bg_color(alt_title_pill, surface, 0);
 	lv_obj_set_style_bg_color(alt_artist_pill, surface, 0);
+	if (alt_format_pill) lv_obj_set_style_bg_color(alt_format_pill, surface, 0);
 	lv_obj_set_style_bg_color(alt_fav_circle, surface, 0);
 
 	if (song_title_label) {
@@ -1218,6 +1220,10 @@ static void paint_alt_tint(void) {
 	if (song_artist_label) {
 		lv_obj_set_style_text_color(song_artist_label, ink, 0);
 		lv_obj_set_style_text_opa(song_artist_label, LV_OPA_80, 0);
+	}
+	if (format_label) {
+		lv_obj_set_style_text_color(format_label, ink, 0);
+		lv_obj_set_style_text_opa(format_label, LV_OPA_70, 0);
 	}
 	update_fav_button();
 	alt_pills_sync();
@@ -2954,7 +2960,18 @@ static void apply_layout(void) {
 			lv_obj_center(fav_btn_obj);
 		}
 		if (format_label) {
-			lv_obj_set_hidden(format_label, true); // the sleeve is not the place for a bitrate
+			if (alt_format_pill) {
+				lv_obj_set_parent(format_label, alt_format_pill);
+				lv_obj_set_style_text_font(format_label, &font_ui_16, 0);
+				lv_obj_set_style_text_align(format_label, LV_TEXT_ALIGN_RIGHT, 0);
+				lv_obj_set_style_text_opa(format_label, LV_OPA_70, 0);
+				lv_obj_set_width(format_label, LV_SIZE_CONTENT);
+				lv_obj_set_hidden(format_label, false);
+				lv_obj_set_hidden(alt_format_pill, false);
+				lv_obj_move_foreground(alt_format_pill);
+			} else {
+				lv_obj_set_hidden(format_label, true);
+			}
 		}
 		if (song_side_obj) {
 			lv_obj_set_hidden(song_side_obj, true);
@@ -2992,11 +3009,17 @@ static void apply_layout(void) {
 			lv_obj_move_to_index(fav_btn_obj, 0);
 		}
 		if (format_label) {
+			if (song_side_obj) lv_obj_set_parent(format_label, song_side_obj);
+			lv_obj_set_style_text_font(format_label, &font_ui_18, 0);
+			lv_obj_set_style_text_align(format_label, LV_TEXT_ALIGN_RIGHT, 0);
+			lv_obj_set_style_text_opa(format_label, LV_OPA_COVER, 0);
+			lv_obj_add_style(format_label, &theme_style_text_dim, 0);
 			lv_obj_set_hidden(format_label, false);
 		}
 		if (song_side_obj) {
 			lv_obj_set_hidden(song_side_obj, false);
 		}
+		if (alt_format_pill) lv_obj_set_hidden(alt_format_pill, true);
 
 		lv_obj_set_hidden(alt_text_col, true);
 		lv_obj_set_hidden(alt_fav_circle, true);
@@ -5590,8 +5613,30 @@ void player_init(gui_config_t *cfg) {
 			alt_artist_pill = pill;
 		}
 	}
-
 	alt_fav_circle = lv_obj_create(cover_panel);
+	lv_obj_remove_style_all(alt_fav_circle);
+	lv_obj_set_size(alt_fav_circle, ALT_FAV_SIZE, ALT_FAV_SIZE);
+	lv_obj_set_style_radius(alt_fav_circle, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_style_bg_opa(alt_fav_circle, LV_OPA_COVER, 0);
+	lv_obj_align(alt_fav_circle, LV_ALIGN_BOTTOM_RIGHT, -ALT_PAD, -ALT_PAD);
+	lv_obj_set_scrollable(alt_fav_circle, false);
+	// Likewise: the star's own button is a child of this and takes its own
+	// presses, so the disc around it has no reason to take any.
+	lv_obj_set_clickable(alt_fav_circle, false);
+	lv_obj_set_hidden(alt_fav_circle, true);
+
+	/* format/rate pill (shown in waveform/alt layout), right side above fav */
+	alt_format_pill = lv_obj_create(cover_panel);
+	lv_obj_remove_style_all(alt_format_pill);
+	lv_obj_set_style_radius(alt_format_pill, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_style_bg_opa(alt_format_pill, LV_OPA_COVER, 0);
+	lv_obj_set_style_pad_hor(alt_format_pill, 10, 0);
+	lv_obj_set_style_pad_ver(alt_format_pill, 4, 0);
+	lv_obj_set_size(alt_format_pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+	lv_obj_align(alt_format_pill, LV_ALIGN_BOTTOM_RIGHT, -ALT_PAD, -(ALT_PAD + ALT_FAV_SIZE + 8));
+	lv_obj_set_scrollable(alt_format_pill, false);
+	lv_obj_set_clickable(alt_format_pill, false);
+	lv_obj_set_hidden(alt_format_pill, true);
 	lv_obj_remove_style_all(alt_fav_circle);
 	lv_obj_set_size(alt_fav_circle, ALT_FAV_SIZE, ALT_FAV_SIZE);
 	lv_obj_set_style_radius(alt_fav_circle, LV_RADIUS_CIRCLE, 0);

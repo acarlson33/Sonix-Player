@@ -62,6 +62,9 @@ void waveform_start(void);
 // no file work of its own once the cache has been read.
 int waveform_get(const char *path, uint8_t *out);
 
+// Best-effort background pre-generation into cache (does not override current wanted track).
+void waveform_prefetch(const char *path);
+
 // Whether the worker is busy on `path` right now, so the page can say "working
 // on it" rather than "there is nothing here".
 bool waveform_pending(const char *path);

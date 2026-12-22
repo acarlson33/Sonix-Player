@@ -1964,7 +1964,7 @@ static lv_obj_t *make_card(lv_obj_t *parent, int width, int height, int top_y) {
 	lv_obj_set_size(card, width, height);
 	lv_obj_align(card, LV_ALIGN_TOP_MID, 0, top_y);
 	lv_obj_add_style(card, &theme_style_card, 0);
-	lv_obj_set_style_radius(card, 20, 0);
+	lv_obj_set_style_radius(card, 24, 0);
 	lv_obj_set_style_border_width(card, 0, 0);
 	lv_obj_set_style_shadow_width(card, 0, 0);
 	lv_obj_set_style_pad_all(card, CARD_PADDING, 0);
@@ -1989,12 +1989,13 @@ void quickpanel_init(gui_config_t *cfg) {
 	lv_obj_set_hidden(veil, true);
 	lv_obj_add_event_cb(veil, veil_clicked_cb, LV_EVENT_CLICKED, NULL);
 
-	// The sheet fills the whole screen, iOS-control-centre style.
+	// Floating sheet with rounded corners (closer to Rekkod control-centre feel).
+	const int panel_margin = 8;
 	panel = lv_obj_create(veil);
-	lv_obj_set_size(panel, cfg->screen_width, panel_h);
-	lv_obj_set_pos(panel, 0, -panel_h);
+	lv_obj_set_size(panel, cfg->screen_width - panel_margin * 2, panel_h);
+	lv_obj_set_pos(panel, panel_margin, -panel_h);
 	lv_obj_add_style(panel, &theme_style_screen, 0);
-	lv_obj_set_style_radius(panel, 0, 0);
+	lv_obj_set_style_radius(panel, 28, 0);
 	lv_obj_set_style_border_width(panel, 0, 0);
 	lv_obj_set_style_pad_hor(panel, cfg->padding, 0);
 	lv_obj_set_style_pad_top(panel, PANEL_PAD_TOP(cfg), 0);
