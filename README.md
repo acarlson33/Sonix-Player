@@ -29,3 +29,11 @@ Run shell script to build:
 ```
 
 `--strip-debug-tools` not required, but it saves a few MB of storage.
+
+You may be asking yourself what the differences are between this and stock sonix-os, and I'll tell you. It's mostly style choices and minor features/improvements.
+
+Firstly, I passed over key parts of sonix-os like the music library and shared utils and fixed bugs and small security issues.
+
+Second, this contains non-stock features/pages. The UI is a touch different, taking theming inspo from the [Rekkod mod](https://github.com/Rekkod-Tree/sonix-player-rekkod-mod), and adding the stats page from [Sonix Visualiser](https://github.com/josephmalam/sonix-visualiser) under More > Stats.
+
+I do plan on adding more stuff in regards to UI in the future, for example I'm currently working on a redo of the library/all-track shuffle feature the music library implements, which I'll push here later. It'll move it to a easier to spot place, and it'll also make the queueing smarter and MUCH more performant (Currently it puts all tracks in the queue which is bad for large libraries perf wise and such)
