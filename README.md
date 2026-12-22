@@ -74,7 +74,7 @@ I do plan on adding more stuff in regards to UI in the future, for example I'm c
 |:-------------|:--------------:|
 | Stats Page     | No        |
 | Radio     | Partial (Lacks some smart features and bug fixes)       |
-| Waveform Improvements       | No        |
+| Waveform Improvements (Mainly fast path, and some light pre-generation/fetching)      | No        |
 | Stability Bug fixes       | Partial (Already relatively stable, this repo just contains additional hardening)      |
 | Theming Changes       | No        |
 | Additional features/fixes not in upstream sonix (Sonix-os PRs: [220](https://github.com/Tartarus6/sonix-player/pull/220), [214](https://github.com/Tartarus6/sonix-player/pull/214), [184](https://github.com/Tartarus6/sonix-player/pull/184), [178](https://github.com/Tartarus6/sonix-player/pull/178), [177](https://github.com/Tartarus6/sonix-player/pull/177), [167](https://github.com/Tartarus6/sonix-player/pull/167), [162](https://github.com/Tartarus6/sonix-player/pull/162)  )     | No (Not merged as of now)       |
