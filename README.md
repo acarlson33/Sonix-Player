@@ -79,5 +79,12 @@ I do plan on adding more stuff in regards to UI in the future, for example I'm c
 | Theming Changes       | No        |
 | Additional features/fixes not in upstream sonix (Sonix-os PRs: [220](https://github.com/Tartarus6/sonix-player/pull/220), [214](https://github.com/Tartarus6/sonix-player/pull/214), [184](https://github.com/Tartarus6/sonix-player/pull/184), [178](https://github.com/Tartarus6/sonix-player/pull/178), [177](https://github.com/Tartarus6/sonix-player/pull/177), [167](https://github.com/Tartarus6/sonix-player/pull/167), [162](https://github.com/Tartarus6/sonix-player/pull/162)  )     | No (Not merged as of now)       |
 | Favorites Improvements (Import favorites from playlist/file)       | No        |
+| Touch Improvements (Clicking on a row in settings toggles it on, like android)       | No        |
 
 I would recommend **stock sonix** to most people, unless you want any of these bonus features, as I'm the sole maintainer (and user currently), so support may not be the best.
+
+## Screenshots
+
+| Radio Update |
+|:-------------|
+| <img width="476" height="800" alt="image" src="https://github.com/user-attachments/assets/81e89477-1fbd-4378-8cb8-f56a61f919ec" /> |
