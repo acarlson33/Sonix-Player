@@ -7,7 +7,7 @@ For the build assuming you have all the deps you need to build for target you do
 In `sonix-player`:
 
 ```sh
-make target -j($nproc)
+make target -j$(nproc)
 ```
 
 After this copy the files to `sonix-packer`
