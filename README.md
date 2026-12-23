@@ -68,7 +68,7 @@ Firstly, I passed over key parts of sonix-os like the music library and shared u
 
 Second, this contains non-stock features/pages. The UI is a touch different, taking theming inspo from the [Rekkod mod](https://github.com/Rekkod-Tree/sonix-player-rekkod-mod), and adding the stats page from [Sonix Visualiser](https://github.com/josephmalam/sonix-visualiser) under More > Stats.
 
-I do plan on adding more stuff in regards to UI in the future, for example I'm currently working on a redo of the library/all-track shuffle feature the music library implements, which I'll push here later. It'll move it to a easier to spot place, and it'll also make the queueing smarter and MUCH more performant (Currently it puts all tracks in the queue which is bad for large libraries perf wise and such)
+I do plan on adding more stuff in regards to UI in the future, since the radio merged in 1.3.4, I've set my eyes on major perf improvements by merging and expanding module functionality from open upstream PRs, so you can get more out of the limited specs. 1.3.5 will likely be mostly performance improvements and fixes of that sort.
 
 | This fork | Stock sonix |
 |:-------------|:--------------:|
