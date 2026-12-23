@@ -32,6 +32,7 @@
 #include "src/system/library/playlists.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/remote/sonixlink.h"
+#include "src/system/modules/module_registry.h"
 #include "src/system/net/wifi.h"
 
 lv_obj_t *sonixlink_screen;
@@ -800,9 +801,13 @@ static void pump_cb(lv_timer_t *timer) {
 }
 
 static void pump_pace(void) {
-	if (pump_timer) {
-		lv_timer_set_period(pump_timer, pump_period());
+	if (!pump_timer) return;
+	if (!module_registry_is_enabled("com.sonix.sonixlink")) {
+		lv_timer_pause(pump_timer);
+		return;
 	}
+	lv_timer_resume(pump_timer);
+	lv_timer_set_period(pump_timer, pump_period());
 }
 
 // ---------------------------------------------------------------------------

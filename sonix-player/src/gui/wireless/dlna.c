@@ -18,6 +18,7 @@
 #include "src/system/audio/audio.h"
 #include "src/system/playback/device_state.h"
 #include "src/system/remote/dlna.h"
+#include "src/system/modules/module_registry.h"
 #include "src/system/core/lang.h"
 #include "src/system/device/system.h"
 #include "src/system/net/wifi.h"
@@ -142,9 +143,10 @@ static lv_timer_t *pump_timer;
 
 // Puts the pump back at the rate the current state calls for.
 static void pump_pace(void) {
-	if (pump_timer) {
-		lv_timer_set_period(pump_timer, dlna_get_enabled() ? PUMP_MS : PUMP_IDLE_MS);
-	}
+	if (!pump_timer) return;
+	if (!module_registry_is_enabled("com.sonix.dlna")) { lv_timer_pause(pump_timer); return; }
+	lv_timer_resume(pump_timer);
+	lv_timer_set_period(pump_timer, dlna_get_enabled() ? PUMP_MS : PUMP_IDLE_MS);
 }
 
 static void pump_cb(lv_timer_t *timer) {
