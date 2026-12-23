@@ -106,7 +106,7 @@ void popover_show(lv_obj_t *anchor, const popover_item_t *items, int count) {
 							  LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
 		lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
 		lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
-		lv_obj_set_style_radius(row, 10, 0);
+		lv_obj_set_style_radius(row, 14, 0);
 		lv_obj_set_style_border_width(row, 0, 0);
 		lv_obj_set_style_shadow_width(row, 0, 0);
 		lv_obj_set_style_pad_hor(row, 14, 0);

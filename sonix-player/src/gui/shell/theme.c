@@ -173,7 +173,7 @@ static void apply_palette(void) {
 	lv_style_set_text_color(&theme_style_text, active->text_primary);
 	lv_style_set_text_color(&theme_style_text_dim, active->text_secondary);
 
-	lv_style_set_image_recolor(&theme_style_icon, active->text_primary);
+	lv_style_set_image_recolor(&theme_style_icon, dynamic_tint ? active->accent : active->text_primary);
 
 	lv_style_set_bg_color(&theme_style_switch, active->surface_pressed);
 	lv_style_set_bg_color(&theme_style_switch_checked, active->accent);
@@ -191,9 +191,11 @@ void theme_init(void) {
 
 	lv_style_init(&theme_style_card);
 	lv_style_set_bg_opa(&theme_style_card, LV_OPA_COVER);
+	lv_style_set_radius(&theme_style_card, 20);
 
 	lv_style_init(&theme_style_card_pressed);
 	lv_style_set_bg_opa(&theme_style_card_pressed, LV_OPA_COVER);
+	lv_style_set_radius(&theme_style_card_pressed, 20);
 	// The default theme grows a pressed button by a few pixels; on a list of
 	// cards that reads as the row jumping out of the list, so pin it flat.
 	lv_style_set_transform_width(&theme_style_card_pressed, 0);

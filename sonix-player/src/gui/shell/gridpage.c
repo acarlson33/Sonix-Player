@@ -16,7 +16,7 @@
 #include "src/system/device/usb.h"
 
 #define GRID_GAP 14
-#define TILE_RADIUS 12 // Adwaita card radius
+#define TILE_RADIUS 18 // softer card radius
 
 static void unavailable_cb(lv_event_t *e) {
 	if (player_sheet_drag_active() || switcher_back_drag_active() || coverflow_drag_active() || pulldown_active()) {

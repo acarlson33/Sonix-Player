@@ -861,7 +861,7 @@ static void queue_drag_start(queue_row_t *row, lv_obj_t *held, lv_point_t point)
 	queue_ghost = lv_obj_create(queue_drag_layer);
 	lv_obj_set_size(queue_ghost, lv_area_get_width(&area), QUEUE_ROW_HEIGHT);
 	lv_obj_add_style(queue_ghost, &theme_style_card, 0);
-	lv_obj_set_style_radius(queue_ghost, 12, 0);
+	lv_obj_set_style_radius(queue_ghost, 16, 0);
 	lv_obj_set_style_border_width(queue_ghost, 2, 0);
 	lv_obj_set_style_border_color(queue_ghost, theme()->accent, 0);
 	lv_obj_set_style_shadow_width(queue_ghost, 0, 0);

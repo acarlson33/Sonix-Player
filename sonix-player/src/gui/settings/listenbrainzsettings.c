@@ -214,7 +214,7 @@ static lv_obj_t *make_field(lv_obj_t *parent, gui_config_t *cfg, const char *pla
 	lv_obj_set_scrollbar_mode(field, LV_SCROLLBAR_MODE_OFF);
 	lv_obj_align(field, LV_ALIGN_TOP_LEFT, cfg->padding, y);
 	lv_obj_add_style(field, &theme_style_card, 0);
-	lv_obj_set_style_radius(field, 12, 0);
+	lv_obj_set_style_radius(field, 16, 0);
 	lv_obj_set_style_border_width(field, 0, 0);
 	lv_obj_set_style_shadow_width(field, 0, 0);
 	lv_obj_set_style_pad_all(field, 14, 0);
@@ -318,7 +318,7 @@ static void build_login(gui_config_t *cfg) {
 	lv_obj_set_size(read_sd_btn, cfg->screen_width - 2 * cfg->padding, 52);
 	lv_obj_align_to(read_sd_btn, note, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 12);
 	lv_obj_add_style(read_sd_btn, &theme_style_switch, 0);
-	lv_obj_set_style_radius(read_sd_btn, 12, 0);
+	lv_obj_set_style_radius(read_sd_btn, 16, 0);
 	lv_obj_set_style_border_width(read_sd_btn, 0, 0);
 	lv_obj_set_style_shadow_width(read_sd_btn, 0, 0);
 	lv_obj_add_event_cb(read_sd_btn, read_sd_cb, LV_EVENT_CLICKED, NULL);

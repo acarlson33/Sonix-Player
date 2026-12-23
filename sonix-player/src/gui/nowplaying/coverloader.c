@@ -353,6 +353,10 @@ void coverloader_request(int slot_index, const char *path, int size) {
 	pthread_mutex_lock(&lock);
 
 	slot_t *slot = &slots[slot_index];
+	if ((slot->pending || slot->running) && slot->size == size && slot->share_w == 0 && slot->share_h == 0 && strcmp(slot->path, path) == 0) {
+		pthread_mutex_unlock(&lock);
+		return;
+	}
 	discard(slot);
 
 	snprintf(slot->path, sizeof(slot->path), "%s", path);
@@ -373,6 +377,10 @@ void coverloader_request_shared(int slot_index, const char *path, int size, int 
 	pthread_mutex_lock(&lock);
 
 	slot_t *slot = &slots[slot_index];
+	if ((slot->pending || slot->running) && slot->size == size && slot->share_w == player_w && slot->share_h == player_h && strcmp(slot->path, path) == 0) {
+		pthread_mutex_unlock(&lock);
+		return;
+	}
 	discard(slot);
 
 	snprintf(slot->path, sizeof(slot->path), "%s", path);
