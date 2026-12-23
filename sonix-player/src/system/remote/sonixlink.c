@@ -27,6 +27,7 @@
 #include "src/system/library/albumart.h"
 #include "src/system/image/art_shrink.h"
 #include "src/system/core/config.h"
+#include "src/system/modules/module_registry.h"
 #include "src/system/library/cue.h"
 #include "src/system/library/folderorder.h"
 #include "src/system/playback/playlist.h"
@@ -84,6 +85,7 @@
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t worker;
 static bool worker_running;
+static volatile bool stop_requested;
 static bool enabled;
 static bool verbose;
 
@@ -363,6 +365,7 @@ bool sonixlink_get_enabled(void) {
 }
 
 void sonixlink_set_enabled(bool on) {
+	if (on && !module_registry_is_enabled("com.sonix.sonixlink")) return;
 	pthread_mutex_lock(&lock);
 	enabled = on;
 	pthread_mutex_unlock(&lock);
@@ -1921,8 +1924,13 @@ static void *art_worker(void *unused) {
 		char path[SONIXLINK_PATH_MAX];
 		int side;
 		pthread_mutex_lock(&art_lock);
-		while (!art_job_queued) {
+		while (!art_job_queued && !stop_requested) {
 			pthread_cond_wait(&art_wake, &art_lock);
+		}
+		if (stop_requested) {
+			art_thread_started = false;
+			pthread_mutex_unlock(&art_lock);
+			return NULL;
 		}
 		snprintf(path, sizeof(path), "%s", art_job_path);
 		side = art_job_side;
@@ -2935,6 +2943,19 @@ static void *sonixlink_worker(void *unused) {
 	}
 
 	for (;;) {
+		if (stop_requested) {
+			for (int i = 0; i < MAX_CLIENTS; i++) {
+				if (clients[i].fd >= 0) client_close(&clients[i]);
+			}
+			if (listener >= 0) { close(listener); listener = -1; }
+			if (beacon >= 0) { close(beacon); beacon = -1; }
+			if (mdns >= 0) { close(mdns); mdns = -1; }
+			pthread_mutex_lock(&lock);
+			address_text[0] = '\0';
+			worker_running = false;
+			pthread_mutex_unlock(&lock);
+			return NULL;
+		}
 		// Bluetooth links handed over since the last pass get a slot of their
 		// own, kept until the link goes quiet.
 		int links[PENDING_LINKS];
@@ -3137,9 +3158,13 @@ static void *sonixlink_worker(void *unused) {
 }
 
 void sonixlink_init(void) {
+	if (stop_requested) {
+		for (int i = 0; i < 20 && (worker_running || art_thread_started); i++) usleep(50 * 1000);
+	}
 	if (worker_running) {
 		return;
 	}
+	stop_requested = false;
 	for (int i = 0; i < MAX_CLIENTS; i++) {
 		clients[i].fd = -1;
 	}
@@ -3157,4 +3182,12 @@ void sonixlink_init(void) {
 	worker_running = true;
 
 	sonixlink_bt_init();
+}
+
+void sonixlink_stop(void) {
+	if (!worker_running && !art_thread_started) return;
+	stop_requested = true; /* worker exits on next loop tick */
+	pthread_mutex_lock(&art_lock);
+	pthread_cond_signal(&art_wake);
+	pthread_mutex_unlock(&art_lock);
 }

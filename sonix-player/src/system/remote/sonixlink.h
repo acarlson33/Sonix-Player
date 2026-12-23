@@ -225,6 +225,7 @@ void sonixlink_command_free(sonixlink_command_t *cmd);
 
 // Starts the worker. It sits idle until the switch is on.
 void sonixlink_init(void);
+void sonixlink_stop(void);
 
 // The switch, remembered across reboots in [wireless] sonixlink.
 bool sonixlink_get_enabled(void);

@@ -21,6 +21,7 @@
 #include "src/system/net/wifi.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/logging.h"
+#include "src/system/modules/module_registry.h"
 
 // The port is the stock player's, and it is not arbitrary: HiBy's phone app
 // looks for the beacon on it, and the address printed on screen has to be the
@@ -749,6 +750,7 @@ bool wifitransfer_available(void) { return exists(THTTPD_BIN) && (exists(WEB_DIR
 static uint32_t running_cache_generation;
 
 void wifitransfer_set_enabled(bool on) {
+	if (on && !module_registry_is_enabled("com.sonix.wifitransfer")) return;
 	g_enabled = on;
 	running_cache_generation++;
 
@@ -835,7 +837,7 @@ void wifitransfer_address(char *out, int size) {
 }
 
 void wifitransfer_watchdog(void) {
-	if (!g_enabled || !wifitransfer_available() || process_running("thttpd")) {
+	if (!g_enabled || !wifitransfer_available() || !module_registry_is_enabled("com.sonix.wifitransfer") || process_running("thttpd")) {
 		return;
 	}
 

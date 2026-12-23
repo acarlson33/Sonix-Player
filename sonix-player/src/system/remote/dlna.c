@@ -1,4 +1,5 @@
 #include "dlna.h"
+#include "src/system/modules/module_registry.h"
 
 #include "src/system/core/respath.h"
 
@@ -1221,6 +1222,7 @@ static void *ctl_worker(void *unused) {
 }
 
 void dlna_set_enabled(bool on) {
+	if (on && !module_registry_is_enabled("com.sonix.dlna")) return;
 	pthread_mutex_lock(&ctl_lock);
 
 	if (!ctl_thread_started) {
