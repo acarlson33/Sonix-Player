@@ -1,4 +1,6 @@
-﻿# Firmware patches
+> Note: Not sure how up to date this is, nor do I know if any of this is relevant to the current version of sonix-os (What currently resides in this branch or the version in the upstream [sonix repo](https://github.com/https://github.com/Tartarus6/sonix-player). Venture on if you dare!!
+ 
+ # Firmware patches
 
 | patch | script | what it fixes |
 |---|---|---|
