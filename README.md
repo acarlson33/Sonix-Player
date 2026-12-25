@@ -86,6 +86,8 @@ I would recommend **stock sonix** to most people, unless you want any of these b
 
 ## Screenshots
 
-| Radio Update                                                                                                                       |
-| :--------------------------------------------------------------------------------------------------------------------------------- |
-| <img width="476" height="800" alt="image" src="https://github.com/user-attachments/assets/81e89477-1fbd-4378-8cb8-f56a61f919ec" /> |
+| Radio Update                                                                                                                       | Appearance/Customization updates (Coming in 1.4) |
+| :--------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------- |
+| <img width="476" height="800" alt="image" src="https://github.com/user-attachments/assets/81e89477-1fbd-4378-8cb8-f56a61f919ec" /> |<img width="472" height="792" alt="image" src="https://github.com/user-attachments/assets/8c6419d9-1e3c-41de-8605-9d7cc7fb5f40" /> |
+| |<img width="472" height="792" alt="image" src="https://github.com/user-attachments/assets/79c925a3-0e66-4f75-8193-8d9b808a4ef6" />|
+
