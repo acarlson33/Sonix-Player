@@ -120,7 +120,6 @@ alacdec_t *alacdec_open(const unsigned char *cookie, int cookie_len) {
 		return NULL;
 	}
 
-	printf("alac: %u Hz, %d ch, %d bit, %d samples per frame\n", sample_rate, channels, bits, a->frame_samples);
 	return a;
 }
 

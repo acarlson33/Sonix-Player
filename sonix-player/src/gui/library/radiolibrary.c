@@ -66,7 +66,7 @@ static void continuous_cb(lv_event_t *e) {
 }
 
 void radiolibrary_init(gui_config_t *cfg) {
-	lv_obj_t *content = settingsrow_page(radiolibrary_screen, cfg, "Radio");
+	lv_obj_t *content = settingsrow_page(radiolibrary_screen, cfg, "music_radio");
 
 	settingsrow_action(content, "Start Radio", start_radio_cb, NULL);
 	settingsrow_action(content, "Reset radio session", reset_session_cb, NULL);

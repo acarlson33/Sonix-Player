@@ -363,7 +363,8 @@ static bool remove_tree(const char *target) {
 			continue;
 		}
 		char child[PATH_MAX_LEN + NAME_MAX + 2];
-		snprintf(child, sizeof(child), "%s/%s", target, de->d_name);
+		int wrote = snprintf(child, sizeof(child), "%s/%s", target, de->d_name);
+		if (wrote < 0 || (size_t)wrote >= sizeof(child)) { ok = false; continue; }
 		if (!remove_tree(child)) {
 			ok = false;
 		}

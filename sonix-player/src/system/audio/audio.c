@@ -3091,7 +3091,7 @@ static void play_wav_file(const char *filepath) {
 	pthread_mutex_unlock(&audio_mutex);
 
 	// Gapless, on the same conditions as the decoded path.
-	bool keep_open = pcm_handle && gapless_enabled && played_to_the_end && !is_paused &&
+	bool keep_open = pcm_handle && (gapless_enabled || fade_enabled) && played_to_the_end && !is_paused &&
 					 (!pcm_is_bluetooth(pcm_handle) || bt_hold_usable(pcm_handle));
 	if (keep_open) {
 		gapless_hold(pcm_handle, info.channels, info.sample_rate, info.out_bits, period_size);
@@ -3879,7 +3879,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// reason behind each.
 	//
 	// Over Bluetooth only while the handle is live: see bt_hold_usable().
-	bool keep_open = pcm_handle && gapless_enabled && played_to_the_end && !is_paused && !passthrough &&
+	bool keep_open = pcm_handle && (gapless_enabled || fade_enabled) && played_to_the_end && !is_paused && !passthrough &&
 					 (!pcm_is_bluetooth(pcm_handle) || bt_hold_usable(pcm_handle));
 	if (keep_open) {
 		gapless_hold(pcm_handle, channels, out_rate, out_bits, period_size);

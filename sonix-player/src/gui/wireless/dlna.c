@@ -186,6 +186,13 @@ static void pump_cb(lv_timer_t *timer) {
 // ---------------------------------------------------------------------------
 
 static void refresh(void) {
+	if (!module_registry_is_enabled("com.sonix.dlna")) {
+		lv_label_set_text(status_label, "Module disabled");
+		lv_obj_add_state(toggle, LV_STATE_DISABLED);
+		hide_receiver();
+		hide(wifi_row);
+		return;
+	}
 	if (!dlna_available()) {
 		lv_label_set_text(status_label, tr(DL_UNAVAILABLE));
 		lv_obj_add_state(toggle, LV_STATE_DISABLED);

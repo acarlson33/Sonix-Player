@@ -639,6 +639,7 @@ static void results_clear(void) {
 	for (int i = 0; i < SEARCH_POOL; i++) {
 		row_unbind(&rows[i]);
 	}
+	coverloader_release_range(COVERLOADER_SEARCH_BASE, COVERLOADER_SEARCH_COUNT);
 	for (int i = 0; i < CAT_COUNT; i++) {
 		library_index_close(cat_ix[i]);
 		cat_ix[i] = NULL;

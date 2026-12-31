@@ -24,6 +24,7 @@
 #include "src/system/net/wifitransfer.h"
 #include "src/system/streaming/radio.h"
 #include "src/system/streaming/streamturn.h"
+#include "src/system/modules/module_registry.h"
 
 lv_obj_t *wifitransfer_screen;
 
@@ -142,6 +143,15 @@ static void set_text(lv_obj_t *label, const char *text) {
 // Everything below the switch, from the state the page is actually in. Cheap
 // enough to run on every tick: it is four labels and a row.
 static void refresh(void) {
+	if (!module_registry_is_enabled("com.sonix.wifitransfer")) {
+		lv_label_set_text(status_label, "Module disabled");
+		lv_label_set_text(url_label, "");
+		lv_label_set_text(addr_label, "");
+		lv_obj_add_state(toggle, LV_STATE_DISABLED);
+		hide(wifi_row);
+		return;
+	}
+
 	if (!wifitransfer_available()) {
 		set_text(status_label, tr("wifitransfer_unavailable"));
 		lv_obj_add_state(toggle, LV_STATE_DISABLED);

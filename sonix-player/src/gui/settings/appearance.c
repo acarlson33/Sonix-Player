@@ -14,6 +14,7 @@
 #include "src/gui/shell/topbar.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
+#include "src/gui/library/medialist.h"
 
 lv_obj_t *appearance_screen;
 
@@ -22,10 +23,17 @@ static lv_obj_t *btn_light;
 static lv_obj_t *btn_clock[4]; // left / centre / right / hidden
 static lv_obj_t *btn_accent[THEME_ACCENT_COUNT]; // the coloured circles
 static lv_obj_t *tint_toggle;
+static lv_obj_t *oled_toggle;
+static lv_obj_t *accent_split_toggle;
+static lv_obj_t *tint_strength_btn[3];
+static lv_obj_t *custom_hue_slider;
 static lv_obj_t *battery_percent_toggle;
 static lv_obj_t *statusbar_always_toggle;
 static lv_obj_t *rounded_corners_toggle;
 static lv_obj_t *text_size_pill[2]; // normal / large
+static lv_obj_t *startup_btn[3];
+static void refresh_accent_buttons(void);
+static void refresh_buttons(void);
 // The status bar draws the battery either way; this setting is only about the
 // number beside it, and is on by default.
 static void battery_percent_cb(lv_event_t *e) {
@@ -56,6 +64,59 @@ static void dynamic_tint_cb(lv_event_t *e) {
 	theme_set_dynamic_tint(lv_obj_has_state(tint_toggle, LV_STATE_CHECKED));
 }
 
+static void oled_black_cb(lv_event_t *e) {
+	(void)e;
+	theme_set_oled_black(lv_obj_has_state(oled_toggle, LV_STATE_CHECKED));
+}
+
+static void tint_strength_refresh(void) {
+	int v = (int)config_get_int("library", "album_tint_strength", 2);
+	for (int i = 0; i < 3; i++) {
+		if (tint_strength_btn[i]) settingsrow_pill_active(tint_strength_btn[i], i == v);
+	}
+}
+
+static void tint_strength_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) return;
+	int v = (int)(intptr_t)lv_event_get_user_data(e);
+	config_set_int("library", "album_tint_strength", v);
+	config_save();
+	tint_strength_refresh();
+	medialist_refresh_album_tint();
+}
+
+static void startup_refresh(void) {
+	int v = (int)config_get_int("ui", "startup_screen", config_get_bool("music", "nowplaying_at_boot", false) ? 1 : 0);
+	if (v < 0 || v > 2) v = 0;
+	for (int i = 0; i < 3; i++) if (startup_btn[i]) settingsrow_pill_active(startup_btn[i], i == v);
+}
+static void startup_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) return;
+	int v = (int)(intptr_t)lv_event_get_user_data(e);
+	config_set_int("ui", "startup_screen", v);
+	config_set_bool("music", "nowplaying_at_boot", v == 1);
+	config_save();
+	startup_refresh();
+}
+
+static void accent_split_cb(lv_event_t *e) {
+	(void)e;
+	theme_set_accent_split(lv_obj_has_state(accent_split_toggle, LV_STATE_CHECKED));
+	refresh_accent_buttons();
+}
+
+static void custom_hue_cb(lv_event_t *e) {
+	(void)e;
+	if (!custom_hue_slider) return;
+	uint16_t h = (uint16_t)lv_slider_get_value(custom_hue_slider);
+	lv_color_t c = lv_color_hsv_to_rgb(h, 80, 100);
+	theme_set_custom_accent(c);
+	if (theme_get_accent() != THEME_ACCENT_CUSTOM) {
+		theme_set_accent(THEME_ACCENT_CUSTOM);
+	}
+	refresh_accent_buttons();
+}
+
 static void refresh_text_size_pills(void) {
 	int active = fonts_large_text() ? FONTS_TEXT_LARGE : FONTS_TEXT_NORMAL;
 	for (int i = 0; i < 2; i++) {
@@ -79,6 +140,9 @@ static void text_size_cb(lv_event_t *e) {
 
 // Paints the pair: the active choice is the filled accent button, the other a
 // quiet neutral, like libadwaita's suggested-action beside a regular button.
+static void refresh_hue_slider(void) { if (custom_hue_slider) theme_apply_slider_knob(custom_hue_slider); }
+static void refresh_pills(void) { startup_refresh(); tint_strength_refresh(); }
+
 static void refresh_buttons(void) {
 	bool dark = theme_is_dark();
 
@@ -96,10 +160,9 @@ static void refresh_buttons(void) {
 static void refresh_accent_buttons(void) {
 	int active_accent = theme_get_accent();
 	for (int i = 0; i < THEME_ACCENT_COUNT; i++) {
-		if (!btn_accent[i]) {
-			continue;
-		}
-		lv_obj_set_style_bg_color(btn_accent[i], theme_accent_preset(i), 0);
+		if (!btn_accent[i]) continue;
+		lv_color_t c = (i == THEME_ACCENT_CUSTOM) ? theme_custom_accent() : theme_accent_preset(i);
+		lv_obj_set_style_bg_color(btn_accent[i], c, 0);
 		if (i == active_accent) {
 			lv_obj_set_style_border_width(btn_accent[i], 3, 0);
 			lv_obj_set_style_border_color(btn_accent[i], theme()->text_primary, 0);
@@ -107,6 +170,10 @@ static void refresh_accent_buttons(void) {
 		} else {
 			lv_obj_set_style_border_width(btn_accent[i], 0, 0);
 		}
+	}
+	if (accent_split_toggle) {
+		if (theme_accent_split()) lv_obj_add_state(accent_split_toggle, LV_STATE_CHECKED);
+		else lv_obj_clear_state(accent_split_toggle, LV_STATE_CHECKED);
 	}
 }
 
@@ -292,12 +359,29 @@ void appearance_init(gui_config_t *cfg) {
 	lv_obj_set_style_pad_all(accent_row, 0, 0);
 	lv_obj_set_style_pad_gap(accent_row, 14, 0);
 	lv_obj_set_scrollable(accent_row, false);
-	lv_obj_set_flex_flow(accent_row, LV_FLEX_FLOW_ROW);
-	lv_obj_set_flex_align(accent_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_flex_flow(accent_row, LV_FLEX_FLOW_ROW_WRAP);
+	lv_obj_set_flex_align(accent_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
 	for (int i = 0; i < THEME_ACCENT_COUNT; i++) {
 		btn_accent[i] = make_accent_circle(accent_row, i);
 	}
+
+	lv_obj_t *hue_label = lv_label_create(accent_card);
+	lv_label_set_text(hue_label, tr("appearance_custom_accent"));
+	lv_obj_add_style(hue_label, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(hue_label, &font_ui_20, 0);
+	custom_hue_slider = lv_slider_create(accent_card);
+	lv_obj_set_width(custom_hue_slider, lv_pct(100));
+	lv_slider_set_range(custom_hue_slider, 0, 359);
+	lv_slider_set_value(custom_hue_slider, 210, LV_ANIM_OFF);
+	lv_obj_add_event_cb(custom_hue_slider, custom_hue_cb, LV_EVENT_VALUE_CHANGED, NULL);
+	lv_obj_add_style(custom_hue_slider, &theme_style_slider_track, LV_PART_MAIN);
+	lv_obj_add_style(custom_hue_slider, &theme_style_accent_bg, LV_PART_INDICATOR);
+	lv_obj_add_style(custom_hue_slider, &theme_style_accent_bg, LV_PART_KNOB);
+	theme_apply_slider_knob(custom_hue_slider);
+
+	settingsrow_toggle(container, "appearance_accent_split", &accent_split_toggle, accent_split_cb);
+	if (theme_accent_split()) lv_obj_add_state(accent_split_toggle, LV_STATE_CHECKED);
 
 	// Straight under the accent, because it is what the tint is made from: the
 	// same hue carried across the backgrounds, the cards and the status bar.
@@ -312,6 +396,29 @@ void appearance_init(gui_config_t *cfg) {
 	lv_obj_add_style(tint_note, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(tint_note, &font_ui_22, 0);
 	lv_label_set_text(tint_note, tr("appearance_dynamic_tint_note"));
+
+	settingsrow_toggle(container, "appearance_oled_black", &oled_toggle, oled_black_cb);
+	if (theme_oled_black()) lv_obj_add_state(oled_toggle, LV_STATE_CHECKED);
+	lv_obj_t *oled_note = lv_label_create(container);
+	lv_label_set_long_mode(oled_note, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(oled_note, lv_pct(100));
+	lv_obj_add_style(oled_note, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(oled_note, &font_ui_22, 0);
+	lv_label_set_text(oled_note, tr("appearance_oled_black_note"));
+
+	lv_obj_t *ats_pills;
+	settingsrow_pills(container, "appearance_album_tint_strength", &ats_pills);
+	tint_strength_btn[0] = settingsrow_pill(ats_pills, "appearance_tint_off", 0, tint_strength_cb);
+	tint_strength_btn[1] = settingsrow_pill(ats_pills, "appearance_tint_subtle", 1, tint_strength_cb);
+	tint_strength_btn[2] = settingsrow_pill(ats_pills, "appearance_tint_strong", 2, tint_strength_cb);
+	tint_strength_refresh();
+
+	lv_obj_t *startup_pills;
+	settingsrow_pills(container, "appearance_startup_screen", &startup_pills);
+	startup_btn[0] = settingsrow_pill(startup_pills, "appearance_startup_home", 0, startup_cb);
+	startup_btn[1] = settingsrow_pill(startup_pills, "appearance_startup_now_playing", 1, startup_cb);
+	startup_btn[2] = settingsrow_pill(startup_pills, "appearance_startup_music", 2, startup_cb);
+	startup_refresh();
 
 	// The picture shown while the player boots, which follows the theme and
 	// the accent unless one of the user's own is chosen.
@@ -360,4 +467,6 @@ void appearance_init(gui_config_t *cfg) {
 	theme_register_refresh(refresh_text_size_pills);
 	theme_register_refresh(refresh_clock_buttons);
 	theme_register_refresh(refresh_accent_buttons);
+	theme_register_refresh(refresh_hue_slider);
+	theme_register_refresh(refresh_pills);
 }

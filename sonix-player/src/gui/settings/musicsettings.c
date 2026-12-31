@@ -950,12 +950,19 @@ static void build_mseb_page(gui_config_t *cfg) {
 
 // Remember track / remember volume: what survives a power cycle.
 static lv_obj_t *remember_track_switch;
+static lv_obj_t *autoplay_on_boot_switch;
 static lv_obj_t *remember_volume_switch;
 
 static void remember_track_cb(lv_event_t *e) {
 	(void)e;
 	bool on = lv_obj_has_state(remember_track_switch, LV_STATE_CHECKED);
 	config_set_int("player", "remember_track", on ? 1 : 0);
+	config_save();
+}
+
+static void autoplay_on_boot_cb(lv_event_t *e) {
+	(void)e;
+	config_set_bool("player", "autoplay_on_boot", lv_obj_has_state(autoplay_on_boot_switch, LV_STATE_CHECKED));
 	config_save();
 }
 
@@ -1178,6 +1185,8 @@ static lv_obj_t *split_artists_switch, *split_artists_pills;
 static lv_obj_t *split_genres_switch, *split_genres_pills;
 static lv_obj_t *unsplit_row;
 static lv_obj_t *split_album_artists_row, *split_album_artists_switch;
+static lv_obj_t *split_artist_primary_row, *split_artist_primary_switch;
+static lv_obj_t *split_genre_primary_row, *split_genre_primary_switch;
 static lv_obj_t *join_albums_switch;
 
 typedef struct {
@@ -1217,12 +1226,16 @@ static void organize_refresh(void) {
 	lv_obj_set_hidden(split_artists_pills, !artists);
 	lv_obj_set_hidden(unsplit_row, !artists);
 	lv_obj_set_hidden(split_album_artists_row, !artists);
+	lv_obj_set_hidden(split_artist_primary_row, !artists);
 	lv_obj_set_state(split_album_artists_switch, LV_STATE_CHECKED, library_split_album_artists());
+	lv_obj_set_state(split_artist_primary_switch, LV_STATE_CHECKED, library_artist_split_primary());
 	for (int i = 0; i < SPLIT_ARTIST_COUNT; i++) {
 		settingsrow_pill_active(split_artist_pill[i], (a & SPLIT_ARTIST_PILLS[i].bit) != 0);
 	}
 	lv_obj_set_state(split_genres_switch, LV_STATE_CHECKED, genres);
 	lv_obj_set_hidden(split_genres_pills, !genres);
+	lv_obj_set_hidden(split_genre_primary_row, !genres);
+	lv_obj_set_state(split_genre_primary_switch, LV_STATE_CHECKED, library_genre_split_primary());
 	for (int i = 0; i < SPLIT_GENRE_COUNT; i++) {
 		settingsrow_pill_active(split_genre_pill[i], (g & SPLIT_GENRE_PILLS[i].bit) != 0);
 	}
@@ -1240,10 +1253,20 @@ static void split_album_artists_cb(lv_event_t *e) {
 	organize_touched();
 }
 
+static void split_artist_primary_cb(lv_event_t *e) {
+	library_set_artist_split_primary(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+	organize_touched();
+}
+
 static void split_genres_cb(lv_event_t *e) {
 	library_set_split_genres(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 	organize_touched();
 	organize_refresh();
+}
+
+static void split_genre_primary_cb(lv_event_t *e) {
+	library_set_genre_split_primary(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+	organize_touched();
 }
 
 // The pills are switches of their own: any number of separators at once.
@@ -1322,6 +1345,8 @@ static void build_scan_page(gui_config_t *cfg) {
 		split_artist_pill[i] = settingsrow_pill_text(split_artists_pills, SPLIT_ARTIST_PILLS[i].text, (int)SPLIT_ARTIST_PILLS[i].bit,
 											   split_artist_pill_cb);
 	}
+	split_artist_primary_row = settingsrow_toggle(container, "musicsettings_split_artist_primary",
+												  &split_artist_primary_switch, split_artist_primary_cb);
 	split_album_artists_row = settingsrow_toggle(container, "musicsettings_split_album_artists",
 												 &split_album_artists_switch, split_album_artists_cb);
 	unsplit_row = settingsrow_add(container, "musicsettings_unsplit_artists", NULL, switch_screen_cb,
@@ -1333,6 +1358,8 @@ static void build_scan_page(gui_config_t *cfg) {
 		split_genre_pill[i] =
 			settingsrow_pill_text(split_genres_pills, SPLIT_GENRE_PILLS[i].text, (int)SPLIT_GENRE_PILLS[i].bit, genre_pill_cb);
 	}
+	split_genre_primary_row = settingsrow_toggle(container, "musicsettings_split_genre_primary",
+												 &split_genre_primary_switch, split_genre_primary_cb);
 	option_note(container, "musicsettings_split_note");
 
 	settingsrow_toggle(container, "musicsettings_join_albums", &join_albums_switch, join_albums_cb);
@@ -1363,10 +1390,39 @@ static void album_head_cb(lv_event_t *e) {
 }
 
 static lv_obj_t *nowplaying_at_boot_switch;
+static lv_obj_t *nowplaying_waveform_switch;
+static lv_obj_t *nowplaying_format_switch;
+static lv_obj_t *nowplaying_bg_btn[3];
 
 static void nowplaying_at_boot_cb(lv_event_t *e) {
-	config_set_bool("music", "nowplaying_at_boot", lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+	bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+	config_set_bool("music", "nowplaying_at_boot", on);
+	config_set_int("ui", "startup_screen", on ? 1 : 0);
 	config_save();
+}
+
+static void nowplaying_waveform_cb(lv_event_t *e) {
+	config_set_bool("nowplaying", "show_waveform", lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+	config_save();
+}
+
+static void nowplaying_format_cb(lv_event_t *e) {
+	config_set_bool("nowplaying", "show_format", lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+	config_save();
+}
+
+static void nowplaying_bg_refresh(void) {
+	int v = (int)config_get_int("nowplaying", "bg_style", 0);
+	if (v < 0 || v > 2) v = 0;
+	for (int i = 0; i < 3; i++) if (nowplaying_bg_btn[i]) settingsrow_pill_active(nowplaying_bg_btn[i], i == v);
+}
+static void nowplaying_bg_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) return;
+	int v = (int)(intptr_t)lv_event_get_user_data(e);
+	config_set_int("nowplaying", "bg_style", v);
+	config_save();
+	nowplaying_bg_refresh();
+	player_refresh_now_playing();
 }
 
 static void go_to_current_cb(lv_event_t *e) {
@@ -1627,6 +1683,12 @@ static void build_nowplaying_page(gui_config_t *cfg) {
 	layout_refresh();
 	theme_register_refresh(layout_refresh);
 
+	settingsrow_toggle(container, "musicsettings_nowplaying_waveform", &nowplaying_waveform_switch,
+					   nowplaying_waveform_cb);
+	if (config_get_bool("nowplaying", "show_waveform", true)) {
+		lv_obj_add_state(nowplaying_waveform_switch, LV_STATE_CHECKED);
+	}
+
 	// Said here rather than left to be discovered: the Waveform arrangement is
 	// built out of a file on the card -- the shape of the track, the sleeve it
 	// takes its colour from, the tags in the pill -- so a radio station, a
@@ -1657,6 +1719,22 @@ static void build_nowplaying_page(gui_config_t *cfg) {
 	option_note(container, "musicsettings_nowplaying_at_boot_note");
 	if (config_get_bool("music", "nowplaying_at_boot", false)) {
 		lv_obj_add_state(nowplaying_at_boot_switch, LV_STATE_CHECKED);
+	}
+
+	settingsrow_toggle(container, "musicsettings_nowplaying_format", &nowplaying_format_switch,
+					   nowplaying_format_cb);
+	if (config_get_bool("nowplaying", "show_format", true)) {
+		lv_obj_add_state(nowplaying_format_switch, LV_STATE_CHECKED);
+	}
+
+	{
+		lv_obj_t *pills;
+		settingsrow_pills(container, "musicsettings_nowplaying_bg", &pills);
+		nowplaying_bg_btn[0] = settingsrow_pill(pills, "musicsettings_nowplaying_bg_blur", 0, nowplaying_bg_cb);
+		nowplaying_bg_btn[1] = settingsrow_pill(pills, "musicsettings_nowplaying_bg_solid", 1, nowplaying_bg_cb);
+		nowplaying_bg_btn[2] = settingsrow_pill(pills, "musicsettings_nowplaying_bg_album", 2, nowplaying_bg_cb);
+		nowplaying_bg_refresh();
+		theme_register_refresh(nowplaying_bg_refresh);
 	}
 
 	switcher_attach_back_gesture(nowplaying_screen);
@@ -1780,6 +1858,11 @@ static void build_playback_page(gui_config_t *cfg) {
 	settingsrow_toggle(container, "musicsettings_remember_track", &remember_track_switch, remember_track_cb);
 	if (config_get_int("player", "remember_track", 0)) {
 		lv_obj_add_state(remember_track_switch, LV_STATE_CHECKED);
+	}
+
+	settingsrow_toggle(container, "musicsettings_autoplay_on_boot", &autoplay_on_boot_switch, autoplay_on_boot_cb);
+	if (config_get_bool("player", "autoplay_on_boot", false)) {
+		lv_obj_add_state(autoplay_on_boot_switch, LV_STATE_CHECKED);
 	}
 	settingsrow_toggle(container, "musicsettings_remember_volume", &remember_volume_switch, remember_volume_cb);
 	if (config_get_int("player", "remember_volume", 0)) {

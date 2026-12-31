@@ -336,7 +336,6 @@ static OggOpusFile *slim_open(const char *filepath, int *err) {
 		slim_close(src);
 		return NULL;
 	}
-	printf("opus: %s opened without its %ld bytes of comments\n", filepath, src->tag_bytes);
 	return of;
 }
 
@@ -372,8 +371,6 @@ opusdec_t *opusdec_open(const char *filepath) {
 	ogg_int64_t total = op_pcm_total(of, -1);
 	o->frames = total > 0 ? (uint64_t)total : 0;
 
-	printf("opus: %s -- 48000 Hz, %d ch%s, %llu frame\n", filepath, o->channels,
-		   o->force_stereo ? " (downmixed from multichannel)" : "", (unsigned long long)o->frames);
 	return o;
 }
 

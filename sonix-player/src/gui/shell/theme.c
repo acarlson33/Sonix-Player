@@ -48,20 +48,20 @@ static theme_palette_t palette_light = {
 // with the dynamic tint on `active` points at a derived copy rather than at
 // either preset.
 static bool dark_selected = true;
+static bool oled_black;
 
 // The dynamic tint: the neutral colours -- backgrounds, cards, the status bar
-// -- borrow the accent's hue, the way Material You colours a system from one
+// borrow the accent's hue, the way Material You colours a system from one
 // seed. Off by default, remembered in the config.
 static bool dynamic_tint;
 
-// The tinted copy of whichever preset is chosen. Rebuilt on every theme,
-// accent or tint change; `active` points here while the tint is on.
+static theme_palette_t effective;
 static theme_palette_t tinted;
 
 static theme_palette_t *active = &palette_dark;
 
 // Accent presets. 0 blue (default), then warm to cool, then gray (Graphite 2).
-static const lv_color_t ACCENT_COLORS[THEME_ACCENT_COUNT] = {
+static const lv_color_t ACCENT_COLORS[7] = {
 	LV_COLOR_MAKE(53, 132, 228),  // blue (#3584e4, default)
 	LV_COLOR_MAKE(255, 120, 0),	  // orange (#ff7800)
 	LV_COLOR_MAKE(229, 165, 10),  // yellow (#e5a50a)
@@ -70,16 +70,40 @@ static const lv_color_t ACCENT_COLORS[THEME_ACCENT_COUNT] = {
 	LV_COLOR_MAKE(213, 97, 153),  // pink (#d56199)
 	LV_COLOR_MAKE(140, 153, 166), // gray/graphite
 };
-static int accent_index;
+static int accent_dark;
+static int accent_light;
+static bool accent_split;
+static lv_color_t custom_accent_dark = LV_COLOR_MAKE(53, 132, 228);
+static lv_color_t custom_accent_light = LV_COLOR_MAKE(53, 132, 228);
+
+static int accent_index_for(bool dark) { return dark ? accent_dark : accent_light; }
+static lv_color_t custom_for(bool dark) { return dark ? custom_accent_dark : custom_accent_light; }
+static void rebuild_active(void);
+static void refresh_all(void);
+static void apply_palette(void);
+
+lv_color_t theme_custom_accent(void) { return custom_for(dark_selected); }
+void theme_set_custom_accent(lv_color_t color) {
+	if (dark_selected || !accent_split) custom_accent_dark = color;
+	if (!dark_selected || !accent_split) custom_accent_light = color;
+	config_set_int("ui", "accent_custom_dark", (int)((uint32_t)lv_color_to_u32(custom_accent_dark)));
+	config_set_int("ui", "accent_custom_light", (int)((uint32_t)lv_color_to_u32(custom_accent_light)));
+	if (theme_get_accent() == THEME_ACCENT_CUSTOM) {
+		rebuild_active(); apply_palette();
+		config_save();
+		refresh_all();
+	} else {
+		config_save();
+	}
+}
 
 lv_color_t theme_accent_preset(int index) {
-	if (index < 0 || index >= THEME_ACCENT_COUNT) {
-		index = 0;
-	}
+	if (index == THEME_ACCENT_CUSTOM) return theme_custom_accent();
+	if (index < 0 || index >= (int)(sizeof(ACCENT_COLORS)/sizeof(ACCENT_COLORS[0]))) index = 0;
 	return ACCENT_COLORS[index];
 }
 
-int theme_get_accent(void) { return accent_index; }
+int theme_get_accent(void) { return accent_index_for(dark_selected); }
 
 // Callers asking to be called back after a theme or accent change. The list
 // grows on demand and has no fixed limit: a dropped registration shows up only
@@ -138,22 +162,38 @@ static lv_color_t tint_with(lv_color_t c, lv_color_t accent, float strength) {
 	return lv_color_make(out[0], out[1], out[2]);
 }
 
+static lv_color_t accent_color_for(bool dark) {
+	int idx = accent_index_for(dark);
+	if (idx == THEME_ACCENT_CUSTOM) return custom_for(dark);
+	if (idx < 0 || idx >= (int)(sizeof(ACCENT_COLORS)/sizeof(ACCENT_COLORS[0]))) idx = 0;
+	return ACCENT_COLORS[idx];
+}
+
 // Points `active` at the chosen preset, or at a tinted copy of it.
 static void rebuild_active(void) {
-	theme_palette_t *base = dark_selected ? &palette_dark : &palette_light;
+	palette_dark.accent = accent_color_for(true);
+	palette_light.accent = accent_color_for(false);
+	effective = dark_selected ? palette_dark : palette_light;
+	if (dark_selected && oled_black) {
+		effective.screen_bg = lv_color_black();
+		effective.panel = lv_color_black();
+		effective.cover_bg = lv_color_black();
+		effective.surface = lv_color_make(0x14, 0x14, 0x14);
+		effective.surface_pressed = lv_color_make(0x26, 0x26, 0x26);
+	}
 
 	if (!dynamic_tint) {
-		active = base;
+		active = &effective;
 		return;
 	}
 
-	float strength = base->dark ? TINT_STRENGTH_DARK : TINT_STRENGTH_LIGHT;
-	tinted = *base;
-	tinted.screen_bg = tint_with(base->screen_bg, base->accent, strength);
-	tinted.surface = tint_with(base->surface, base->accent, strength);
-	tinted.surface_pressed = tint_with(base->surface_pressed, base->accent, strength);
-	tinted.panel = tint_with(base->panel, base->accent, strength);
-	tinted.cover_bg = tint_with(base->cover_bg, base->accent, strength);
+	float strength = effective.dark ? TINT_STRENGTH_DARK : TINT_STRENGTH_LIGHT;
+	tinted = effective;
+	tinted.screen_bg = tint_with(effective.screen_bg, effective.accent, strength);
+	tinted.surface = tint_with(effective.surface, effective.accent, strength);
+	tinted.surface_pressed = tint_with(effective.surface_pressed, effective.accent, strength);
+	tinted.panel = tint_with(effective.panel, effective.accent, strength);
+	tinted.cover_bg = tint_with(effective.cover_bg, effective.accent, strength);
 	// Text keeps the plain colours: the monochrome icons are recoloured with
 	// text_primary, and they are meant to come through the tint untouched.
 	active = &tinted;
@@ -173,7 +213,7 @@ static void apply_palette(void) {
 	lv_style_set_text_color(&theme_style_text, active->text_primary);
 	lv_style_set_text_color(&theme_style_text_dim, active->text_secondary);
 
-	lv_style_set_image_recolor(&theme_style_icon, dynamic_tint ? active->accent : active->text_primary);
+	lv_style_set_image_recolor(&theme_style_icon, active->accent);
 
 	lv_style_set_bg_color(&theme_style_switch, active->surface_pressed);
 	lv_style_set_bg_color(&theme_style_switch_checked, active->accent);
@@ -220,14 +260,18 @@ void theme_init(void) {
 
 	// Whatever was chosen last time. Dark is the default for a first boot.
 	dark_selected = config_get_bool("ui", "dark_theme", true);
+	oled_black = config_get_bool("ui", "oled_black", false);
 
-	// The accent as it was left; both palettes carry the same one.
-	accent_index = (int)config_get_int("ui", "accent", 0);
-	if (accent_index < 0 || accent_index >= THEME_ACCENT_COUNT) {
-		accent_index = 0;
-	}
-	palette_dark.accent = ACCENT_COLORS[accent_index];
-	palette_light.accent = ACCENT_COLORS[accent_index];
+	accent_split = config_get_bool("ui", "accent_split", false);
+	int legacy_accent = (int)config_get_int("ui", "accent", 0);
+	accent_dark = (int)config_get_int("ui", "accent_dark", legacy_accent);
+	accent_light = (int)config_get_int("ui", "accent_light", legacy_accent);
+	if (accent_dark < 0 || accent_dark >= THEME_ACCENT_COUNT) accent_dark = 0;
+	if (accent_light < 0 || accent_light >= THEME_ACCENT_COUNT) accent_light = 0;
+	uint32_t cd = (uint32_t)config_get_int("ui", "accent_custom_dark", (int)lv_color_to_u32(custom_accent_dark));
+	uint32_t cl = (uint32_t)config_get_int("ui", "accent_custom_light", (int)lv_color_to_u32(custom_accent_light));
+	custom_accent_dark = lv_color_hex(cd);
+	custom_accent_light = lv_color_hex(cl);
 
 	dynamic_tint = config_get_bool("ui", "dynamic_tint", true);
 
@@ -235,7 +279,7 @@ void theme_init(void) {
 	apply_palette();
 
 	// The marker on the flash may be missing or older than these settings.
-	bootlogo_follow(active->dark, accent_index);
+	bootlogo_follow(active->dark, theme_get_accent());
 }
 
 void theme_apply_slider_knob(lv_obj_t *slider) {
@@ -337,10 +381,13 @@ static bool screen_is_stale(lv_obj_t *screen) {
 }
 
 // One tree, refreshed against the styles it carries. LV_STYLE_PROP_ANY takes
-// the object's own properties and recurses into its children.
+// refreshes this object and its children (style prop changes don't always propagate visually).
 static void refresh_tree(lv_obj_t *obj) {
-	if (obj) {
-		lv_obj_refresh_style(obj, LV_PART_ANY, LV_STYLE_PROP_ANY);
+	if (!obj) return;
+	lv_obj_refresh_style(obj, LV_PART_ANY, LV_STYLE_PROP_ANY);
+	uint32_t n = lv_obj_get_child_count(obj);
+	for (uint32_t i = 0; i < n; i++) {
+		refresh_tree(lv_obj_get_child(obj, i));
 	}
 }
 
@@ -379,27 +426,52 @@ void theme_toggle(void) {
 	config_save();
 
 	// The boot logo follows the theme and the accent; see bootlogo.h.
-	bootlogo_follow(active->dark, accent_index);
+	bootlogo_follow(active->dark, theme_get_accent());
 
 	refresh_all();
 }
 
 void theme_set_accent(int index) {
-	if (index < 0 || index >= THEME_ACCENT_COUNT) {
-		index = 0;
-	}
-	accent_index = index;
-	palette_dark.accent = ACCENT_COLORS[index];
-	palette_light.accent = ACCENT_COLORS[index];
+	if (index < 0 || index >= THEME_ACCENT_COUNT) index = 0;
+	if (dark_selected || !accent_split) accent_dark = index;
+	if (!dark_selected || !accent_split) accent_light = index;
 	rebuild_active(); // the tint is drawn from the accent, so it moves with it
 	apply_palette();
 
-	config_set_int("ui", "accent", index);
+	config_set_int("ui", "accent_dark", accent_dark);
+	config_set_int("ui", "accent_light", accent_light);
+	config_set_int("ui", "accent", theme_get_accent());
 	config_save();
 
-	bootlogo_follow(active->dark, accent_index);
+	bootlogo_follow(active->dark, theme_get_accent());
 
 	refresh_all();
+}
+
+bool theme_accent_split(void) { return accent_split; }
+void theme_set_accent_split(bool on) {
+	if (accent_split == on) return;
+	accent_split = on;
+	if (!on) {
+		/* unify to current mode */
+		int v = theme_get_accent();
+		accent_dark = accent_light = v;
+		custom_accent_dark = custom_accent_light = theme_custom_accent();
+	}
+	config_set_bool("ui", "accent_split", accent_split);
+	config_set_int("ui", "accent_dark", accent_dark);
+	config_set_int("ui", "accent_light", accent_light);
+	config_save();
+	rebuild_active(); apply_palette(); refresh_all();
+}
+
+bool theme_oled_black(void) { return oled_black; }
+void theme_set_oled_black(bool on) {
+	if (oled_black == on) return;
+	oled_black = on;
+	config_set_bool("ui", "oled_black", on);
+	config_save();
+	rebuild_active(); apply_palette(); refresh_all();
 }
 
 bool theme_dynamic_tint(void) { return dynamic_tint; }

@@ -189,8 +189,6 @@ sndfile_t *sndfile_open(const char *filepath) {
 	s->bits = bits_of(info.format);
 	s->frames = info.frames > 0 ? (uint64_t)info.frames : 0;
 
-	printf("sndfile: %s -- %d Hz, %d ch, %d bit, %llu frame\n", filepath, s->sample_rate, s->channels, s->bits,
-		   (unsigned long long)s->frames);
 	return s;
 }
 

@@ -167,9 +167,8 @@ static int clamp_width(int hundredths) {
 // ---------------------------------------------------------------------------
 
 // Starting frequencies. Nothing special about them -- any band can be moved
-// anywhere -- but spreading them over octaves makes the page readable at a
-// glance, where ten bands all at 1 kHz look like a bug.
-static const int PEQ_DEFAULT_FREQ[PEQ_BANDS] = {31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
+// anywhere -- but spreading them across the range makes the page readable.
+static const int PEQ_DEFAULT_FREQ[PEQ_BANDS] = {25, 40, 63, 100, 160, 250, 400, 630, 1000, 1600, 2500, 4000, 6300, 10000, 16000};
 
 static int clamp_int(int value, int low, int high) {
 	if (value < low) {

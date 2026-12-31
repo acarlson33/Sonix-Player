@@ -504,8 +504,8 @@ static wave_build_t build(const char *path, uint8_t *bars) {
 			uint64_t col_end = ((uint64_t)(col + 1) * total) / WAVEFORM_BARS;
 			uint64_t col_frames = col_end > col_start ? (col_end - col_start) : 1;
 			uint64_t want = col_frames;
-			if (want > 8192) want = 8192; /* enough for a stable average */
-			if (decoder_seek_to_frame(dec, col_start) != 0) { seek_ok = false; break; }
+			if (want > 2048) want = 2048; /* enough for a stable average */
+			if (!decoder_seek_to_frame(dec, col_start)) { seek_ok = false; break; }
 
 			uint64_t got_total = 0;
 			while (got_total < want) {
@@ -542,6 +542,7 @@ static wave_build_t build(const char *path, uint8_t *bars) {
 			if (col + 1 < WAVEFORM_BARS) publish_partial(path, power, counted, col + 1);
 		}
 		if (seek_ok && result == WAVE_BUILD_OK) {
+			publish_partial(path, power, counted, WAVEFORM_BARS);
 			sampled = true;
 			done = total;
 		} else if (result == WAVE_BUILD_CANCELLED) {
@@ -550,7 +551,7 @@ static wave_build_t build(const char *path, uint8_t *bars) {
 			/* seek failed: fall back to full sequential decode from start */
 			memset(power, 0, sizeof(power));
 			memset(counted, 0, sizeof(counted));
-			if (decoder_seek_to_frame(dec, 0) != 0) {
+			if (!decoder_seek_to_frame(dec, 0)) {
 				decoder_close(dec);
 				dec = decoder_open(path, format);
 				if (!dec) {
@@ -758,24 +759,26 @@ static void *worker_main(void *arg) {
 // the face of it
 // ---------------------------------------------------------------------------
 
+static bool waveform_try_cache_dir(const char *root) {
+	if (!root || !root[0]) return false;
+	char dir[480];
+	snprintf(dir, sizeof(dir), "%s/.local", root);
+	mkdir(dir, 0777); // already there is the usual answer
+	char path[512];
+	snprintf(path, sizeof(path), "%s/waveform.dat", dir);
+	FILE *f = fopen(path, "ab");
+	if (!f) return false;
+	fclose(f);
+	snprintf(cache_path, sizeof(cache_path), "%s", path);
+	return true;
+}
+
 void waveform_set_cache_dir(const char *sd_root) {
 	cache_path[0] = '\0';
-	if (!sd_root || !sd_root[0]) {
-		return;
-	}
-	char dir[480];
-	snprintf(dir, sizeof(dir), "%s/.local", sd_root);
-	mkdir(dir, 0777); // already there is the usual answer
-	snprintf(cache_path, sizeof(cache_path), "%s/waveform.dat", dir);
-
-	FILE *f = fopen(cache_path, "ab");
-	if (!f) {
-		fprintf(stderr, "waveform: '%s' cannot be written (%s); shapes will be computed every time\n", cache_path,
-				strerror(errno));
-		cache_path[0] = '\0';
-		return;
-	}
-	fclose(f);
+	if (waveform_try_cache_dir(sd_root)) return;
+	/* fallback: persist on internal storage when SD unavailable/unwritable */
+	if (waveform_try_cache_dir("/data/sonix")) return;
+	waveform_try_cache_dir("/tmp"); /* non-persistent last resort */
 }
 
 void waveform_start(void) {

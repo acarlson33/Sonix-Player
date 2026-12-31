@@ -22,8 +22,8 @@ bool axpcharge_applies(void) {
 #ifdef HOST_BUILD
 
 // The simulator has no PMIC: the switches are shown and saved, nothing more.
-void axpcharge_set(bool limit_voltage, bool limit_current) {
-	(void)limit_voltage;
+void axpcharge_set(uint8_t voltage_target, bool limit_current) {
+	(void)voltage_target;
 	(void)limit_current;
 }
 void axpcharge_tick(void) {}
@@ -75,12 +75,12 @@ bool axpcharge_reg_write(uint8_t reg, uint8_t value) {
 #define CURRENT_KEY "axp_charge_current"
 
 static bool configured;
-static bool want_voltage, want_current;
+static uint8_t want_voltage; // REG64h[2:0] target, 0 = stock
+static bool want_current;
 static bool holding;
 static long long next_ms;
 
-// The voltage to go back to: the register as first found, unless it already
-// held the cap, left there by an earlier run.
+// The voltage to go back to when target is stock.
 static uint8_t voltage_stock = AXP_VOLTAGE_STOCK;
 static bool voltage_seen;
 
@@ -146,11 +146,14 @@ static bool apply_voltage(void) {
 	}
 	if (!voltage_seen) {
 		voltage_seen = true;
-		if ((v & AXP_VOLTAGE_MASK) != AXP_VOLTAGE_CAP) {
-			voltage_stock = v & AXP_VOLTAGE_MASK;
+		uint8_t cur = v & AXP_VOLTAGE_MASK;
+		if (cur == AXP_VOLTAGE_STOCK) {
+			voltage_stock = cur;
 		}
+		/* if it holds a limit we may have set before, keep default stock (4.40V) */
 	}
-	return set_field(AXP_REG_VOLTAGE, AXP_VOLTAGE_MASK, want_voltage ? AXP_VOLTAGE_CAP : voltage_stock);
+	uint8_t target = (want_voltage >= 2 && want_voltage <= 5) ? want_voltage : voltage_stock;
+	return set_field(AXP_REG_VOLTAGE, AXP_VOLTAGE_MASK, target);
 }
 
 // On: a current above the cap is saved, then lowered; one already at or below
@@ -186,7 +189,8 @@ static bool apply(void) {
 	ok = apply_current() && ok;
 
 	uint8_t status;
-	holding = want_voltage && axp_read(AXP_REG_STATUS, &status) && (status & 7u) == AXP_STATUS_DONE;
+	holding = want_voltage > 0 && want_voltage < voltage_stock && axp_read(AXP_REG_STATUS, &status) &&
+		  (status & 7u) == AXP_STATUS_DONE;
 	return ok;
 }
 
@@ -206,17 +210,29 @@ static void log_first_contact(void) {
 		   current_ma(cur & AXP_CURRENT_MASK));
 }
 
-void axpcharge_set(bool limit_voltage, bool limit_current) {
+static int voltage_mv(uint8_t v) {
+	switch (v & AXP_VOLTAGE_MASK) {
+	case 1: return 4000;
+	case 2: return 4100;
+	case 3: return 4200;
+	case 4: return 4350;
+	case 5: return 4400;
+	default: return 0;
+	}
+}
+
+void axpcharge_set(uint8_t voltage_target, bool limit_current) {
 	if (!axpcharge_applies()) {
 		return;
 	}
 	log_first_contact();
 	configured = true;
-	want_voltage = limit_voltage;
+	want_voltage = voltage_target;
 	want_current = limit_current;
 	bool ok = apply();
 	next_ms = now_ms() + REASSERT_MS;
-	printf("axpcharge: charge limit %s, 500 mA limit %s%s\n", want_voltage ? "on" : "off",
+	uint8_t target = (want_voltage >= 2 && want_voltage <= 5) ? want_voltage : voltage_stock;
+	printf("axpcharge: charge voltage %dmV, 500 mA limit %s%s\n", voltage_mv(target),
 		   want_current ? "on" : "off", ok ? "" : " (the PMIC did not take it, retrying)");
 }
 

@@ -14,6 +14,7 @@
 #include "src/gui/streaming/qobuzpage.h"
 #include "src/gui/streaming/radiopage.h"
 #include "src/gui/streaming/tidalpage.h"
+#include "src/gui/library/statspage.h"
 
 #if GB_CORE
 #include "src/gui/gearboy/gearboypage.h"
@@ -81,6 +82,21 @@ static const sonix_module_t k_mod_files = {
 	.caps_required = SONIX_CAP_STORAGE,
 	.more_tile_count = 1,
 	.more_tiles = k_files_tiles,
+};
+
+static const sonix_more_tile_t k_stats_tiles[] = {
+	{ "stats", "stats", &icon_menu_most_played, &statspage_screen, NULL, SONIX_CAP_NONE },
+};
+
+static const sonix_module_t k_mod_stats = {
+	.id = "com.sonix.stats",
+	.name = "Stats",
+	.api_major = SONIX_MODULE_API_MAJOR,
+	.api_minor = SONIX_MODULE_API_MINOR,
+	.kind = SONIX_MODULE_KIND_UI,
+	.caps_required = SONIX_CAP_NONE,
+	.more_tile_count = 1,
+	.more_tiles = k_stats_tiles,
 };
 
 static const sonix_more_tile_t k_flappy_tiles[] = {
@@ -285,6 +301,7 @@ const sonix_module_t *const g_sonix_builtin_modules[] = {
 #endif
 	&k_mod_books,
 	&k_mod_files,
+	&k_mod_stats,
 	&k_mod_flappy,
 	&k_mod_metronome,
 	&k_mod_lastfm,

@@ -71,15 +71,27 @@ bool theme_is_dark(void);
 void theme_toggle(void);
 
 // The accent colour, chosen from a fixed set of presets (Appearance > Accent
-// colour): 0 blue (default), 1 orange, 2 yellow, 3 green, 4 purple, 5 pink, 6 gray.
-// Applies to both dark and light palettes, persists in the config.
-#define THEME_ACCENT_COUNT 7
+// colour): 0 blue (default), 1 orange, 2 yellow, 3 green, 4 purple, 5 pink, 6 gray,
+// 7 custom.
+// Persists in the config (per dark/light mode when separated).
+#define THEME_ACCENT_COUNT 8
+#define THEME_ACCENT_CUSTOM (THEME_ACCENT_COUNT - 1)
 lv_color_t theme_accent_preset(int index);
 int theme_get_accent(void);
 void theme_set_accent(int index);
+// Custom accent color (used when accent index == THEME_ACCENT_CUSTOM).
+lv_color_t theme_custom_accent(void);
+void theme_set_custom_accent(lv_color_t color);
+// Separate accent per dark/light mode.
+bool theme_accent_split(void);
+void theme_set_accent_split(bool on);
 
 // Picks a specific theme rather than flipping; no-op when already active.
 void theme_set_dark(bool dark);
+
+// Pure-black dark backgrounds (OLED). Only affects dark theme.
+bool theme_oled_black(void);
+void theme_set_oled_black(bool on);
 
 // The dynamic tint (Appearance > Dynamic tint): the neutral colours --
 // backgrounds, cards, the status bar -- borrow the accent's hue, the way

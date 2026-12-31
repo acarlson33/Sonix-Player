@@ -1825,6 +1825,110 @@ void cover_free(cover_image_t *img) {
 // cheaper the second time. An entry at that size is worth keeping for the few
 // hundred albums a card holds, but not for anything larger.
 #define THUMB_DISK_MAX_SIZE 216
+
+#define THUMB_RAM_MAX 32
+#define THUMB_RAM_MAX_BYTES (1024 * 1024)
+
+typedef struct {
+	char path[512];
+	uint64_t source_id;
+	int size;
+	bool dir;
+	bool valid;
+	bool found;
+	uint32_t use;
+	cover_image_t image;
+} thumb_ram_entry_t;
+
+static thumb_ram_entry_t thumb_ram[THUMB_RAM_MAX];
+static uint32_t thumb_ram_use;
+static pthread_mutex_t thumb_ram_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static bool cover_img_clone(const cover_image_t *src, cover_image_t *out) {
+	memset(out, 0, sizeof(*out));
+	if (!src || !src->pixels || src->dsc.data_size == 0) return false;
+	out->pixels = (uint8_t *)malloc(src->dsc.data_size);
+	if (!out->pixels) return false;
+	memcpy(out->pixels, src->pixels, src->dsc.data_size);
+	out->dsc = src->dsc;
+	out->dsc.data = out->pixels;
+	out->has_tone = src->has_tone;
+	out->tone = src->tone;
+	out->tone_luma = src->tone_luma;
+	out->tone_light = src->tone_light;
+	return true;
+}
+
+static bool thumb_ram_get(const char *path, int size, bool dir, cover_image_t *out) {
+	bool ok = false;
+	pthread_mutex_lock(&thumb_ram_lock);
+	for (int i = 0; i < THUMB_RAM_MAX; i++) {
+		thumb_ram_entry_t *e = &thumb_ram[i];
+		if (!e->valid || e->dir != dir || e->size != size || strcmp(e->path, path) != 0) continue;
+		if (e->found) ok = cover_img_clone(&e->image, out);
+		e->use = ++thumb_ram_use;
+		break;
+	}
+	pthread_mutex_unlock(&thumb_ram_lock);
+	return ok;
+}
+
+static bool thumb_ram_get_source(uint64_t source_id, int size, bool dir, cover_image_t *out) {
+	bool ok = false;
+	if (source_id == 0) return false;
+	pthread_mutex_lock(&thumb_ram_lock);
+	for (int i = 0; i < THUMB_RAM_MAX; i++) {
+		thumb_ram_entry_t *e = &thumb_ram[i];
+		if (!e->valid || e->dir != dir || e->size != size || e->source_id != source_id) continue;
+		if (e->found) ok = cover_img_clone(&e->image, out);
+		e->use = ++thumb_ram_use;
+		break;
+	}
+	pthread_mutex_unlock(&thumb_ram_lock);
+	return ok;
+}
+
+static void thumb_ram_put(const char *path, uint64_t source_id, int size, bool dir, const cover_image_t *img) {
+	if (!path || !img || !img->pixels) return;
+	pthread_mutex_lock(&thumb_ram_lock);
+	thumb_ram_entry_t *e = NULL;
+	for (int i = 0; i < THUMB_RAM_MAX; i++) {
+		if (thumb_ram[i].valid && thumb_ram[i].dir == dir && thumb_ram[i].size == size && strcmp(thumb_ram[i].path, path) == 0) { e = &thumb_ram[i]; break; }
+	}
+	if (!e && source_id != 0) {
+		for (int i = 0; i < THUMB_RAM_MAX; i++) {
+			if (thumb_ram[i].valid && thumb_ram[i].source_id == source_id && thumb_ram[i].dir == dir && thumb_ram[i].size == size) { e = &thumb_ram[i]; break; }
+		}
+	}
+	if (!e) { for (int i = 0; i < THUMB_RAM_MAX; i++) if (!thumb_ram[i].valid) { e = &thumb_ram[i]; break; } }
+	if (!e) {
+		int victim = 0;
+		for (int i = 1; i < THUMB_RAM_MAX; i++) if (thumb_ram[i].use < thumb_ram[victim].use) victim = i;
+		e = &thumb_ram[victim];
+		cover_free(&e->image);
+		memset(e, 0, sizeof(*e));
+	} else {
+		cover_free(&e->image);
+		memset(e, 0, sizeof(*e));
+	}
+	snprintf(e->path, sizeof(e->path), "%s", path);
+	e->source_id = source_id; e->size = size; e->dir = dir;
+	if (cover_img_clone(img, &e->image)) { e->valid = true; e->found = true; e->use = ++thumb_ram_use; }
+	else { memset(e, 0, sizeof(*e)); pthread_mutex_unlock(&thumb_ram_lock); return; }
+
+	size_t total = 0; int valid = 0;
+	for (int i = 0; i < THUMB_RAM_MAX; i++) { if (!thumb_ram[i].valid) continue; valid++; total += thumb_ram[i].image.dsc.data_size; }
+	while (valid > 0 && (valid > THUMB_RAM_MAX || total > THUMB_RAM_MAX_BYTES)) {
+		int victim = -1;
+		for (int i = 0; i < THUMB_RAM_MAX; i++) { if (!thumb_ram[i].valid) continue; if (victim < 0 || thumb_ram[i].use < thumb_ram[victim].use) victim = i; }
+		if (victim < 0) break;
+		total -= thumb_ram[victim].image.dsc.data_size;
+		cover_free(&thumb_ram[victim].image);
+		memset(&thumb_ram[victim], 0, sizeof(thumb_ram[victim]));
+		valid--;
+	}
+	pthread_mutex_unlock(&thumb_ram_lock);
+}
 #define THUMB_WAV_EPOCH "|w2"
 
 // A cached "no artwork here" is a row with no width, and its height carries
@@ -2284,6 +2388,12 @@ bool cover_thumb_cached(const char *path, int size, cover_image_t *out) {
 bool cover_thumb_load(const char *path, bool is_dir, int size, cover_image_t *out) {
 	memset(out, 0, sizeof(*out));
 
+	if (thumb_ram_get(path, size, is_dir, out)) return true;
+	if (!is_dir) {
+		uint64_t sid = cover_source_id(path);
+		if (thumb_ram_get_source(sid, size, is_dir, out)) return true;
+	}
+
 	// A track answers for itself: its embedded art, or a cover file next to it.
 	// Asking the folder first -- the "an album shares one picture" shortcut --
 	// breaks as soon as a folder holds tracks from different albums, since every
@@ -2299,6 +2409,7 @@ bool cover_thumb_load(const char *path, bool is_dir, int size, cover_image_t *ou
 	if (cacheable) {
 		bool has_image = false;
 		if (thumb_db_load(key, out, &has_image)) {
+			if (has_image) thumb_ram_put(path, !is_dir ? cover_source_id(path) : 0, size, is_dir, out);
 			return has_image;
 		}
 	}
@@ -2315,6 +2426,9 @@ bool cover_thumb_load(const char *path, bool is_dir, int size, cover_image_t *ou
 	// failure would leave that track without a cover for good.
 	if (cacheable && built != COVER_BUILD_FAILED) {
 		thumb_db_store(key, out, built == COVER_BUILD_OK);
+	}
+	if (built == COVER_BUILD_OK) {
+		thumb_ram_put(path, !is_dir ? cover_source_id(path) : 0, size, is_dir, out);
 	}
 
 	return built == COVER_BUILD_OK;

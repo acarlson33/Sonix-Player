@@ -144,7 +144,7 @@ static bool back_goes_to_player(void) {
 // the width on release it completes; short of that it snaps back.
 // ---------------------------------------------------------------------------
 
-#define BACK_DRAG_COMMIT_PX 10	// sideways movement that starts the drag
+#define BACK_DRAG_COMMIT_PX 28	// sideways movement that starts the drag
 #define BACK_COMMIT_FRACTION 3	// release beyond width/3 goes back
 #define BACK_ANIM_MS 140
 
@@ -159,8 +159,8 @@ static lv_draw_buf_t *back_snapshot;	// the previous page, rendered once
 // Swipe-up from the bottom edge to go home. Same feel as swipe-back: the page
 // follows the finger, the main menu shows underneath, release past a third of
 // the height commits.
-#define HOME_DRAG_EDGE_PX 96
-#define HOME_DRAG_COMMIT_PX 10
+#define HOME_DRAG_EDGE_PX 48
+#define HOME_DRAG_COMMIT_PX 32
 #define HOME_COMMIT_FRACTION 3
 #define HOME_ANIM_MS 140
 
@@ -877,15 +877,16 @@ void switch_screen_cb(lv_event_t *e) {
 }
 
 // The chevron sits over the artwork when the player is open with a cover
-// loaded, and the artwork backdrop is always the dark treatment, so there it
-// must be light regardless of the theme. Both halves of that condition are
-// tracked, because either can change while the other holds.
+// loaded. Pick white or dark for contrast with the cover.
+static bool chevron_cover_light;
+
 static void chevron_apply_color(void) {
 	if (!back_btn_icon) {
 		return;
 	}
 	if (chevron_in_player && chevron_over_cover) {
-		lv_obj_set_style_image_recolor(back_btn_icon, lv_color_white(), 0);
+		lv_color_t c = chevron_cover_light ? lv_color_hex(0x161616) : lv_color_white();
+		lv_obj_set_style_image_recolor(back_btn_icon, c, 0);
 		lv_obj_set_style_image_recolor_opa(back_btn_icon, LV_OPA_COVER, 0);
 	} else if (!chevron_in_player && chevron_tint_screen && chevron_page == chevron_tint_screen) {
 		lv_obj_set_style_image_recolor(back_btn_icon, chevron_tint, 0);
@@ -896,8 +897,9 @@ static void chevron_apply_color(void) {
 	}
 }
 
-void back_btn_over_cover(bool over_cover) {
+void back_btn_over_cover(bool over_cover, bool light_cover) {
 	chevron_over_cover = over_cover;
+	chevron_cover_light = light_cover;
 	chevron_apply_color();
 }
 

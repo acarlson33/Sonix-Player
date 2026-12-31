@@ -654,6 +654,10 @@ static void queue_scroll_to(int scroll, lv_anim_enable_t anim) {
 
 static void queue_rebuild(void) {
 	queue_layout();
+	/* queue source in title */
+	const char *src = playlist_album();
+	if (src && src[0]) lv_label_set_text(queue_title, src);
+	else lv_label_set_text(queue_title, tr("trackmenu_queue"));
 	// Opened on Now playing rather than at the top: the top is wherever the
 	// history begins, which may be days ago.
 	queue_scroll_to(queue_now_top(), LV_ANIM_OFF);
@@ -1724,6 +1728,34 @@ static void add_to_playlist_cb(void *user) {
 	switcher_set_player_return(playlistpage_screen);
 }
 
+static void save_queue_playlist_cb(void *user) {
+	(void)user;
+	int count = playlist_count();
+	if (count <= 0) {
+		gui_notify_popup("trackmenu_queue_empty");
+		return;
+	}
+	char name[96] = "Queue";
+	for (int n = 2; n < 100 && library_playlist_exists(name); n++) snprintf(name, sizeof(name), "Queue %d", n);
+	library_playlist_writer_t *w = library_playlist_write_begin(name);
+	if (!w) return;
+	bool ok = true;
+	for (int i = 0; i < count; i++) {
+		char path[1024];
+		if (!playlist_path_at(i, path, sizeof(path))) continue;
+		library_playlist_row_t row = {0};
+		snprintf(row.path, sizeof(row.path), "%s", path);
+		const char *base = strrchr(path, '/');
+		base = base ? base + 1 : path;
+		snprintf(row.title, sizeof(row.title), "%.255s", base);
+		row.seconds = -1;
+		row.present = true;
+		ok = library_playlist_write_row(w, &row) && ok;
+	}
+	library_playlist_write_end(w, ok);
+	if (ok) gui_notify_popup("playlist_saved");
+}
+
 // "Show album": the record the playing track came off. Backing out of it
 // returns to the player, like everything else this menu opens.
 static void open_album_cb(void *user) {
@@ -1838,6 +1870,7 @@ void trackmenu_open(lv_obj_t *anchor) {
 	static const popover_item_t ITEMS[] = {
 		{"trackmenu_queue", open_queue_cb, NULL},
 		{"add_to_playlist", add_to_playlist_cb, NULL},
+		{"trackmenu_save_queue", save_queue_playlist_cb, NULL},
 		{"show_album", open_album_cb, NULL},
 		{"details", open_details_cb, NULL},
 		{"settings", open_settings_cb, NULL},
@@ -1845,6 +1878,7 @@ void trackmenu_open(lv_obj_t *anchor) {
 	static const popover_item_t ITEMS_PODCAST[] = {
 		{"trackmenu_queue", open_queue_cb, NULL},
 		{"add_to_playlist", add_to_playlist_cb, NULL},
+		{"trackmenu_save_queue", save_queue_playlist_cb, NULL},
 		{"trackmenu_show_podcast", open_album_cb, NULL},
 		{"details", open_details_cb, NULL},
 		{"settings", open_settings_cb, NULL},
@@ -1854,7 +1888,7 @@ void trackmenu_open(lv_obj_t *anchor) {
 	device_state_get(&state);
 	bool podcast = state.current_file[0] && podcastcache_is_episode(state.current_file);
 
-	popover_show(anchor, podcast ? ITEMS_PODCAST : ITEMS, 5);
+	popover_show(anchor, podcast ? ITEMS_PODCAST : ITEMS, 6);
 }
 
 void trackmenu_init(gui_config_t *cfg) {

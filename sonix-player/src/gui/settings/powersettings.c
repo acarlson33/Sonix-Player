@@ -39,7 +39,33 @@ static lv_obj_t *led_on_switch, *led_off_switch, *led_off_card;
 static lv_obj_t *key_lock_switch;
 static lv_obj_t *standby_switch, *standby_value, *standby_slider, *standby_card;
 static lv_obj_t *charge_note;
-static lv_obj_t *axp_limit_switch, *axp_current_switch; // the R1's two, instead of the slider
+static lv_obj_t *axp_voltage_value, *axp_voltage_slider;
+static lv_obj_t *axp_current_switch; // AXP2101 (R1) charge controls
+
+static const struct { uint8_t reg; const char *label; } AXP_VOLTAGE[] = {
+	{2, "4.10V"},
+	{3, "4.20V"},
+	{4, "4.35V"},
+	{5, "4.40V"},
+};
+#define AXP_VOLTAGE_COUNT ((int)(sizeof(AXP_VOLTAGE) / sizeof(AXP_VOLTAGE[0])))
+
+static uint8_t axp_voltage_setting(void) {
+	/* Backward compat: old bool charge_limit_80 => 4.20V */
+	int v = (int)config_get_int("power", "charge_voltage", -1);
+	if (v < 2 || v > 5) {
+		v = config_get_bool("power", "charge_limit_80", false) ? 3 : 5;
+	}
+	return (uint8_t)v;
+}
+
+static int axp_voltage_index(void) {
+	uint8_t v = axp_voltage_setting();
+	for (int i = 0; i < AXP_VOLTAGE_COUNT; i++) {
+		if (AXP_VOLTAGE[i].reg == v) return i;
+	}
+	return AXP_VOLTAGE_COUNT - 1;
+}
 
 // --- reading the saved values ---
 
@@ -90,16 +116,16 @@ static void set_checked(lv_obj_t *sw, bool on) {
 
 void powersettings_apply(void) {
 	if (axpcharge_applies()) {
-		// The R1 has no percentage slider: a percentage limit saved on it
-		// becomes the 80 % switch.
-		if (config_get_int("power", "charge_limit", 100) < 100) {
-			config_set_int("power", "charge_limit", 100);
+		// Migrate old percentage limit to a voltage target once.
+		if (config_get_int("power", "charge_voltage", -1) < 0 &&
+			config_get_int("power", "charge_limit", 100) < 100) {
+			config_set_int("power", "charge_voltage", 3);
 			config_set_bool("power", "charge_limit_80", true);
+			config_set_int("power", "charge_limit", 100);
 			config_save();
 		}
 		power_set_charge_limit(100);
-		axpcharge_set(config_get_bool("power", "charge_limit_80", false),
-					  config_get_bool("power", "charge_500ma", false));
+		axpcharge_set(axp_voltage_setting(), config_get_bool("power", "charge_500ma", false));
 	} else {
 		power_set_charge_limit(CHARGE_LIMIT_MIN + (charge_index() * CHARGE_LIMIT_STEP));
 	}
@@ -124,8 +150,12 @@ static void refresh_labels(void) {
 	if (charge_value) {
 		lv_label_set_text_fmt(charge_value, "%d%%", CHARGE_LIMIT_MIN + (charge_index() * CHARGE_LIMIT_STEP));
 	}
-	if (axp_limit_switch) {
-		set_checked(axp_limit_switch, config_get_bool("power", "charge_limit_80", false));
+	if (axp_voltage_slider) {
+		int idx = axp_voltage_index();
+		lv_slider_set_value(axp_voltage_slider, idx, LV_ANIM_OFF);
+		if (axp_voltage_value) {
+			lv_label_set_text(axp_voltage_value, AXP_VOLTAGE[idx].label);
+		}
 		set_checked(axp_current_switch, config_get_bool("power", "charge_500ma", false));
 	}
 	lv_label_set_text(auto_off_value, tr(AUTO_OFF[auto_off_index()].label));
@@ -177,9 +207,12 @@ static void charge_changed_cb(lv_event_t *e) {
 	refresh_labels();
 }
 
-static void axp_limit_toggled_cb(lv_event_t *e) {
+static void axp_voltage_changed_cb(lv_event_t *e) {
 	(void)e;
-	config_set_bool("power", "charge_limit_80", lv_obj_has_state(axp_limit_switch, LV_STATE_CHECKED));
+	int index = (int)lv_slider_get_value(axp_voltage_slider);
+	if (index < 0) index = 0;
+	if (index >= AXP_VOLTAGE_COUNT) index = AXP_VOLTAGE_COUNT - 1;
+	config_set_int("power", "charge_voltage", AXP_VOLTAGE[index].reg);
 	config_save();
 	powersettings_apply();
 	refresh_labels();
@@ -277,13 +310,15 @@ void powersettings_init(gui_config_t *cfg) {
 	// everywhere else.
 	bool pmic = axpcharge_applies();
 	if (pmic) {
-		settingsrow_toggle(container, "power_charge_limit_80", &axp_limit_switch, axp_limit_toggled_cb);
+		settingsrow_slider(container, "power_charge_voltage", AXP_VOLTAGE_COUNT, &axp_voltage_value, &axp_voltage_slider,
+						   axp_voltage_changed_cb);
+		lv_slider_set_value(axp_voltage_slider, axp_voltage_index(), LV_ANIM_OFF);
 		lv_obj_t *limit_note = lv_label_create(container);
 		lv_label_set_long_mode(limit_note, LV_LABEL_LONG_WRAP);
 		lv_obj_set_width(limit_note, lv_pct(100));
 		lv_obj_add_style(limit_note, &theme_style_text_dim, 0);
 		lv_obj_set_style_text_font(limit_note, &font_ui_22, 0);
-		lv_label_set_text(limit_note, tr("power_charge_limit_80_note"));
+		lv_label_set_text(limit_note, tr("power_charge_voltage_note"));
 		settingsrow_toggle(container, "power_charge_500ma", &axp_current_switch, axp_current_toggled_cb);
 	} else {
 		settingsrow_slider(container, "power_charge_limit", CHARGE_LIMIT_COUNT, &charge_value, &charge_slider,

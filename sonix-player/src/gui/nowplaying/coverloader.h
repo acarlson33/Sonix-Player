@@ -45,6 +45,7 @@
 // one (Music > Library). One picture, the size of most of the
 // screen's width.
 #define COVERLOADER_ALBUM_HEAD 90
+#define COVERLOADER_QUICKPANEL 91
 
 // Starts the worker. Safe to call more than once.
 void coverloader_start(void);
@@ -62,6 +63,9 @@ void coverloader_request_shared(int slot, const char *path, int size, int player
 // Forgets the slot: anything pending is abandoned and anything already decoded
 // for it is freed.
 void coverloader_release(int slot);
+
+// Releases a contiguous slot range [base, base+count).
+void coverloader_release_range(int base, int count);
 
 // Collects a finished image. Returns false while the worker is still busy, or
 // if there was no artwork. `found` says which of the two it was, so a caller

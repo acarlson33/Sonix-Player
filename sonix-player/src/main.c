@@ -21,6 +21,7 @@
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/gui.h"
 #include "src/gui/nowplaying/player.h"
+#include "src/gui/library/music.h"
 #include "src/gui/settings/powersettings.h"
 #include "src/gui/settings/settings.h"
 #include "src/system/device/adb.h"
@@ -28,6 +29,7 @@
 #include "src/system/playback/sleeptimer.h"
 #include "src/system/audio/usbaudio.h"
 #include "src/system/audio/audio.h"
+#include "src/system/playback/device_state.h"
 #include "src/system/library/audiobookdb.h"
 #include "src/system/bluetooth/bluetooth.h"
 #include "src/system/bluetooth/btlog.h"
@@ -95,6 +97,12 @@ static void host_shot_poll_cb(lv_timer_t *timer) {
 // decode and an audio open, which must not run while the very first frame is
 // still being put together. It is scheduled a moment after the UI has painted.
 // True when a track was put back.
+static void maybe_autoplay_on_boot(void) {
+	if (!config_get_bool("player", "autoplay_on_boot", false)) return;
+	device_state_t st; device_state_get(&st);
+	if (st.current_file[0] && st.status != AUDIO_STATUS_PLAYING) audio_resume();
+}
+
 static bool restore_saved_track(void) {
 	char saved_track[512];
 	double saved_pos = 0;
@@ -141,10 +149,12 @@ static bool restore_saved_track(void) {
 	if (queue_count > 0) {
 		player_restore_list((const char *const *)queue, queue_count, queue_index, queue_custom, saved_track, saved_pos);
 		library_queue_free(queue, queue_count);
+		maybe_autoplay_on_boot();
 		return true;
 	}
 
 	player_restore_track(saved_track, saved_pos);
+	maybe_autoplay_on_boot();
 	return true;
 }
 
@@ -2294,20 +2304,22 @@ int main(int argc, char **argv) {
 		set_volume_percent(level);
 	}
 
-	// "Remember track", once the first frames are on screen (see the timer).
-	//
-	// Except with "Show Now Playing at startup" (Music > Display options): then
-	// the first frame is the now-playing page, so the track is put back here,
-	// before it, and the page opened over the home screen without the slide.
-	// The artwork still arrives from its worker a moment later.
-	if (config_get_int("player", "remember_track", 0)) {
-		if (config_get_bool("music", "nowplaying_at_boot", false)) {
+	// Startup screen + optional track restore.
+	// startup_screen: 0 home, 1 now playing, 2 music
+	int startup = (int)config_get_int("ui", "startup_screen", config_get_bool("music", "nowplaying_at_boot", false) ? 1 : 0);
+	bool remember = config_get_int("player", "remember_track", 0) != 0;
+	if (remember) {
+		if (startup == 1) {
 			if (restore_saved_track()) {
 				player_sheet_open(false);
 			}
 		} else {
 			lv_timer_create(restore_track_timer_cb, 600, NULL);
+			if (startup == 2) lv_screen_load_anim(music_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
 		}
+	} else {
+		if (startup == 1) player_sheet_open(false);
+		else if (startup == 2) lv_screen_load_anim(music_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
 	}
 
 

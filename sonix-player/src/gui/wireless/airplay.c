@@ -16,6 +16,7 @@
 #include "src/system/remote/airplay.h"
 #include "src/system/core/lang.h"
 #include "src/system/net/wifi.h"
+#include "src/system/modules/module_registry.h"
 
 lv_obj_t *airplay_screen;
 
@@ -75,6 +76,13 @@ static void hide_receiver(void) {
 // ---------------------------------------------------------------------------
 
 static void refresh(void) {
+	if (!module_registry_is_enabled("com.sonix.airplay")) {
+		lv_label_set_text(status_label, "Module disabled");
+		lv_obj_add_state(toggle, LV_STATE_DISABLED);
+		hide_receiver();
+		hide(wifi_row);
+		return;
+	}
 	if (!airplay_available()) {
 		lv_label_set_text(status_label, tr(AP_UNAVAILABLE));
 		lv_obj_add_state(toggle, LV_STATE_DISABLED);

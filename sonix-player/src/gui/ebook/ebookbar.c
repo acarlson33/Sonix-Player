@@ -8,6 +8,7 @@
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/icons.h"
 #include "src/system/core/config.h"
+#include "src/system/device/clock.h"
 #include "src/system/playback/device_state.h"
 #include "src/system/core/lang.h"
 
@@ -264,13 +265,19 @@ void ebookbar_refresh(ebookbar_t *bar, const ebookbar_state_t *state) {
 		time_t now = time(NULL);
 		struct tm local;
 		localtime_r(&now, &local);
+		int hour = local.tm_hour;
+		if (!clock_use_24h()) {
+			hour = hour % 12;
+			if (hour == 0) {
+				hour = 12;
+			}
+		}
 		// The separator goes in front of the clock only when something is in
 		// front of it -- the battery counts, and it is not in either string.
 		if (head_used || battery_on) {
 			append(tail, sizeof(tail), &tail_used, BAR_SEPARATOR);
 		}
-		tail_used += (size_t)snprintf(tail + tail_used, sizeof(tail) - tail_used, "%02d:%02d", local.tm_hour,
-									  local.tm_min);
+		tail_used += (size_t)snprintf(tail + tail_used, sizeof(tail) - tail_used, "%d:%02d", hour, local.tm_min);
 	}
 
 	if (head[0]) {

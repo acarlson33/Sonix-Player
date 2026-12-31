@@ -67,6 +67,7 @@ typedef enum {
 	THEME_LIGHT = 0,
 	THEME_SEPIA,
 	THEME_DARK,
+	THEME_AUTO,
 } reader_theme_t;
 
 // How a page gives way to the next one.
@@ -159,6 +160,8 @@ static lv_color_t paper_colour(void) {
 		return lv_color_hex(0xF3E9D2);
 	case THEME_DARK:
 		return lv_color_hex(0x14140F);
+	case THEME_AUTO:
+		return theme_is_dark() ? lv_color_hex(0x14140F) : lv_color_hex(0xFBFBF8);
 	case THEME_LIGHT:
 	default:
 		return lv_color_hex(0xFBFBF8);
@@ -171,6 +174,8 @@ static lv_color_t ink_colour(void) {
 		return lv_color_hex(0x40352A);
 	case THEME_DARK:
 		return lv_color_hex(0xC8C6BE);
+	case THEME_AUTO:
+		return theme_is_dark() ? lv_color_hex(0xC8C6BE) : lv_color_hex(0x1A1A18);
 	case THEME_LIGHT:
 	default:
 		return lv_color_hex(0x1A1A18);
@@ -2318,12 +2323,12 @@ static void build_font(void) {
 // how the book looks, and how a page gives way to the next
 // ---------------------------------------------------------------------------
 
-static lv_obj_t *theme_pills[3];
+static lv_obj_t *theme_pills[4];
 static lv_obj_t *turn_rows[3];
 static lv_obj_t *turn_ticks[3];
 
 static void theme_refresh(void) {
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < 4; i++) {
 		if (theme_pills[i]) {
 			settingsrow_pill_active(theme_pills[i], i == (int)opt_theme);
 		}
@@ -2437,6 +2442,7 @@ static void build_theme(void) {
 	theme_pills[0] = settingsrow_pill(pills, "ebookreader_theme_paper", THEME_LIGHT, theme_cb);
 	theme_pills[1] = settingsrow_pill(pills, "ebookreader_theme_sepia", THEME_SEPIA, theme_cb);
 	theme_pills[2] = settingsrow_pill(pills, "ebookreader_theme_night", THEME_DARK, theme_cb);
+	theme_pills[3] = settingsrow_pill(pills, "ebookreader_theme_auto", THEME_AUTO, theme_cb);
 	theme_refresh();
 
 	lv_obj_t *heading = lv_label_create(menu_body);

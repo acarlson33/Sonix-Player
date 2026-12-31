@@ -1,0 +1,533 @@
+diff --git a/FEATURES.md b/FEATURES.md
+index d36f21feac..405cbefc01 100644
+--- a/FEATURES.md
++++ b/FEATURES.md
+@@ -105,6 +105,7 @@ This is everything Sonix Player can do today, on both the **R1** and the **R3 Pr
+ - **Radio** - thousands of stations by country, language or genre, plus search, favourites and recently played. MP3, AAC and FLAC stations.
+   > **My stations** - write your own list in a `radio.txt` file in the root of the card, one station per line: `name, address`.
+ - **ListenBrainz** - scrobbles what you listen to to ListenBrainz with a user token. Without Wi-Fi the plays are kept and sent the next time the player connects.
++  > Files with MusicBrainz IDs in their tags, as MusicBrainz Picard writes them, also send those IDs, so each listen is linked to the exact recording and release, with the right cover art.
+ - **Last.fm** - scrobbles what you listen to Last.fm with a user session. Sign in from Music settings → Last.fm by scanning the QR code with your phone, signing in on that site, then pressing Done on the player. Without Wi-Fi the plays wait and are sent on the next connection.
+ 
+ ## Podcasts
+diff --git a/sonix-player/src/system/library/metadata.c b/sonix-player/src/system/library/metadata.c
+index 90fe676362..e3d342c9e2 100644
+--- a/sonix-player/src/system/library/metadata.c
++++ b/sonix-player/src/system/library/metadata.c
+@@ -103,6 +103,130 @@ static void append_value(char *dst, size_t dst_size, const char *value, size_t l
+ 	dst[have + 2 + len] = '\0';
+ }
+ 
++// ---------------------------------------------------------------------------
++// MusicBrainz identifiers, in whichever tag format carries them
++// ---------------------------------------------------------------------------
++
++bool metadata_mbid_parse(const char *s, size_t len, char *out) {
++	if (!s || len != METADATA_MBID_SIZE - 1) {
++		return false;
++	}
++	for (size_t i = 0; i < len; i++) {
++		bool dash_here = i == 8 || i == 13 || i == 18 || i == 23;
++		if (dash_here ? s[i] != '-' : !isxdigit((unsigned char)s[i])) {
++			return false;
++		}
++	}
++	if (out) {
++		for (size_t i = 0; i < len; i++) {
++			out[i] = (char)tolower((unsigned char)s[i]);
++		}
++		out[len] = '\0';
++	}
++	return true;
++}
++
++// Every UUID in the value, in order: one tag can hold several artists, joined
++// by whatever its tagger joins values with ("; ", "/", a NUL in ID3v2.4), and
++// the separator is never part of a UUID, so looking for the UUIDs themselves
++// reads all of them the same way. Anything that is not one is skipped, and so
++// is a UUID run together with letters or digits on either side: that is a
++// damaged tag, and what it was meant to say cannot be known.
++typedef void (*mbid_found_cb)(metadata_mbids_t *mb, const char *mbid);
++
++static void mbid_scan(metadata_mbids_t *mb, const char *value, size_t len, mbid_found_cb found) {
++	const size_t want = METADATA_MBID_SIZE - 1;
++	size_t i = 0;
++	while (i + want <= len) {
++		char mbid[METADATA_MBID_SIZE];
++		bool starts_token = i == 0 || !(isalnum((unsigned char)value[i - 1]) || value[i - 1] == '-');
++		bool ends_token = i + want == len || !(isalnum((unsigned char)value[i + want]) || value[i + want] == '-');
++		if (starts_token && ends_token && metadata_mbid_parse(value + i, want, mbid)) {
++			found(mb, mbid);
++			i += want;
++		} else {
++			i++;
++		}
++	}
++}
++
++static void mbid_take_recording(metadata_mbids_t *mb, const char *mbid) {
++	if (!mb->recording[0])
++		memcpy(mb->recording, mbid, METADATA_MBID_SIZE);
++}
++static void mbid_take_release(metadata_mbids_t *mb, const char *mbid) {
++	if (!mb->release[0])
++		memcpy(mb->release, mbid, METADATA_MBID_SIZE);
++}
++static void mbid_take_release_group(metadata_mbids_t *mb, const char *mbid) {
++	if (!mb->release_group[0])
++		memcpy(mb->release_group, mbid, METADATA_MBID_SIZE);
++}
++static void mbid_take_track(metadata_mbids_t *mb, const char *mbid) {
++	if (!mb->track[0])
++		memcpy(mb->track, mbid, METADATA_MBID_SIZE);
++}
++static void mbid_take_artist(metadata_mbids_t *mb, const char *mbid) {
++	for (int i = 0; i < mb->artist_count; i++) {
++		if (strcmp(mb->artists[i], mbid) == 0)
++			return; // the same artist twice: once from TXXX, once repeated
++	}
++	if (mb->artist_count < METADATA_MBID_ARTISTS_MAX) {
++		memcpy(mb->artists[mb->artist_count++], mbid, METADATA_MBID_SIZE);
++	}
++}
++
++// The tag names, compared with the spaces and underscores taken out and
++// without regard to case: "MusicBrainz Release Group Id" from Picard in ID3 and
++// MP4, MUSICBRAINZ_RELEASEGROUPID in Vorbis and APE, and the Vorbis spelling
++// again in the TXXX frames ffmpeg writes when it converts a FLAC to MP3.
++// True when `key` is one of them, whether or not its value held a UUID.
++static bool mbid_field(song_metadata_t *out, const char *key, const char *value, size_t len) {
++	char name[48];
++	size_t n = 0;
++	for (const char *k = key; *k && n + 1 < sizeof(name); k++) {
++		if (*k != ' ' && *k != '_') {
++			name[n++] = (char)toupper((unsigned char)*k);
++		}
++	}
++	name[n] = '\0';
++	if (strncmp(name, "MUSICBRAINZ", 11) != 0) {
++		return false;
++	}
++
++	static const struct {
++		const char *name;
++		mbid_found_cb take;
++	} FIELDS[] = {
++		{"MUSICBRAINZTRACKID", mbid_take_recording}, {"MUSICBRAINZALBUMID", mbid_take_release}, {"MUSICBRAINZRELEASEGROUPID", mbid_take_release_group}, {"MUSICBRAINZRELEASETRACKID", mbid_take_track}, {"MUSICBRAINZARTISTID", mbid_take_artist},
++	};
++	for (size_t i = 0; i < sizeof(FIELDS) / sizeof(FIELDS[0]); i++) {
++		if (strcmp(name, FIELDS[i].name) == 0) {
++			mbid_scan(&out->mbids, value, len, FIELDS[i].take);
++			return true;
++		}
++	}
++	return false;
++}
++
++// What one source of tags found and the other did not: each field on its own,
++// and the artists as a whole -- mixing two lists would credit a track to the
++// union of two taggers' opinions.
++static void mbids_fill_missing(metadata_mbids_t *out, const metadata_mbids_t *from) {
++	if (!out->recording[0])
++		memcpy(out->recording, from->recording, METADATA_MBID_SIZE);
++	if (!out->release[0])
++		memcpy(out->release, from->release, METADATA_MBID_SIZE);
++	if (!out->release_group[0])
++		memcpy(out->release_group, from->release_group, METADATA_MBID_SIZE);
++	if (!out->track[0])
++		memcpy(out->track, from->track, METADATA_MBID_SIZE);
++	if (out->artist_count == 0) {
++		memcpy(out->artists, from->artists, sizeof(out->artists));
++		out->artist_count = from->artist_count;
++	}
++}
++
+ // ---------------------------------------------------------------------------
+ // Vorbis comment parsing, shared by FLAC and OGG Vorbis
+ // ---------------------------------------------------------------------------
+@@ -398,6 +522,11 @@ static void apply_vorbis_comment(song_metadata_t *out, const char *comment, size
+ 		return;
+ 	}
+ 
++	// A repeated MUSICBRAINZ_ARTISTID is another artist, which it adds.
++	if (mbid_field(out, key, value, value_len)) {
++		return;
++	}
++
+ 	// A repeated ARTIST or GENRE comment is another value of the same tag.
+ 	if (strcmp(key, "ARTIST") == 0) {
+ 		append_value(out->artist, sizeof(out->artist), value, value_len);
+@@ -1013,6 +1142,16 @@ static void id3_txxx(song_metadata_t *out, uint8_t encoding, const uint8_t *data
+ 	}
+ 
+ 	char text[256];
++	if (strncmp(key, "MUSICBRAINZ", 11) == 0) {
++		// Every string the frame holds: Picard puts several artists in one
++		// ID3v2.4 TXXX as separate strings, and decoding only the first would
++		// credit a collaboration to whoever came first.
++		text[0] = '\0';
++		id3_values(encoding, value, value_len, text, sizeof(text), false);
++		if (mbid_field(out, key, text, strlen(text))) {
++			return;
++		}
++	}
+ 	id3_decode_text(encoding, value, value_len, text, sizeof(text));
+ 	if (strcmp(key, "SERIES") == 0) {
+ 		copy_bounded(out->series, sizeof(out->series), text);
+@@ -1029,6 +1168,27 @@ static void id3_txxx(song_metadata_t *out, uint8_t encoding, const uint8_t *data
+ 	}
+ }
+ 
++// UFID: an owner, as a NUL-terminated Latin-1 string, then up to 64 bytes of
++// identifier. Picard's is owned by "http://musicbrainz.org" and holds the
++// recording's MBID as text -- the canonical place for it on an MP3, so it is
++// taken over a TXXX:MusicBrainz Track Id wherever the two frames sit.
++static void id3_ufid(song_metadata_t *out, const uint8_t *data, size_t len) {
++	static const char OWNER[] = "http://musicbrainz.org";
++	const size_t owner_len = sizeof(OWNER) - 1;
++	if (len <= owner_len + 1 || memcmp(data, OWNER, owner_len) != 0 || data[owner_len] != '\0') {
++		return;
++	}
++	const char *id = (const char *)data + owner_len + 1;
++	size_t id_len = len - owner_len - 1;
++	while (id_len > 0 && (id[id_len - 1] == '\0' || id[id_len - 1] == ' ')) {
++		id_len--;
++	}
++	char mbid[METADATA_MBID_SIZE];
++	if (metadata_mbid_parse(id, id_len, mbid)) {
++		memcpy(out->mbids.recording, mbid, METADATA_MBID_SIZE);
++	}
++}
++
+ // ---------------------------------------------------------------------------
+ // Reading a tag's bytes
+ //
+@@ -1156,6 +1316,7 @@ static void fill_missing(song_metadata_t *out, const song_metadata_t *from) {
+ 		copy_bounded(out->series, sizeof(out->series), from->series);
+ 	if (!out->series_part[0])
+ 		copy_bounded(out->series_part, sizeof(out->series_part), from->series_part);
++	mbids_fill_missing(&out->mbids, &from->mbids);
+ 	if (out->track_number == 0)
+ 		out->track_number = from->track_number;
+ 	if (out->disc_number == 0)
+@@ -1311,7 +1472,7 @@ static bool read_id3v2(FILE *f, song_metadata_t *out) {
+ 		if (v22) {
+ 			static const char *const V22_MAP[][2] = {{"TT2", "TIT2"}, {"TP1", "TPE1"}, {"TP2", "TPE2"},
+ 													 {"TAL", "TALB"}, {"TCO", "TCON"}, {"TRK", "TRCK"},
+-													 {"TPA", "TPOS"}, {"TYE", "TYER"}, {"TXX", "TXXX"},
++													 {"TPA", "TPOS"}, {"TYE", "TYER"}, {"TXX", "TXXX"}, {"UFI", "UFID"},
+ 													 {"ULT", "USLT"}, {"SLT", "SYLT"}, {"TCP", "TCMP"},
+ 													 {"COM", "COMM"}, {"TOR", "TORY"}};
+ 			for (size_t i = 0; i < sizeof(V22_MAP) / sizeof(V22_MAP[0]); i++) {
+@@ -1326,7 +1487,8 @@ static bool read_id3v2(FILE *f, song_metadata_t *out) {
+ 					  strcmp(frame_id, "TPE1") == 0 || strcmp(frame_id, "TPE2") == 0 || strcmp(frame_id, "TALB") == 0 ||
+ 					  strcmp(frame_id, "TCON") == 0 || strcmp(frame_id, "TRCK") == 0 || strcmp(frame_id, "TPOS") == 0 ||
+ 					  strcmp(frame_id, "TYER") == 0 || strcmp(frame_id, "TDRC") == 0 || strcmp(frame_id, "TORY") == 0 ||
+-					  strcmp(frame_id, "TDOR") == 0 || strcmp(frame_id, "TXXX") == 0 || strcmp(frame_id, "TCMP") == 0;
++					  strcmp(frame_id, "TDOR") == 0 || strcmp(frame_id, "TXXX") == 0 || strcmp(frame_id, "TCMP") == 0 ||
++					  strcmp(frame_id, "UFID") == 0;
+ 
+ 		bool lyrics_frame = lyrics_wanted && (strcmp(frame_id, "USLT") == 0 || strcmp(frame_id, "SYLT") == 0);
+ 		bool comment_frame = description_wanted && strcmp(frame_id, "COMM") == 0;
+@@ -1398,6 +1560,8 @@ static bool read_id3v2(FILE *f, song_metadata_t *out) {
+ 			}
+ 		} else if (strcmp(frame_id, "TXXX") == 0) {
+ 			id3_txxx(out, data[0], data + 1, len - 1);
++		} else if (strcmp(frame_id, "UFID") == 0) {
++			id3_ufid(out, data, len);
+ 		} else if (v24 && (strcmp(frame_id, "TPE1") == 0 || strcmp(frame_id, "TCON") == 0)) {
+ 			// In ID3v2.4 a text frame may hold several strings, each ended by
+ 			// a terminator: several artists, several genres.
+@@ -2245,6 +2409,18 @@ static void read_mp4_metadata(const char *filepath, song_metadata_t *out) {
+ 		replaygain_field(out, "REPLAYGAIN_ALBUM_PEAK", value, strlen(value));
+ 	}
+ 
++	// And the MusicBrainz identifiers, under Picard's names or the Vorbis ones
++	// a converted file keeps. The container keeps one value per atom, so a
++	// track credited to several artists comes out with the first.
++	static const char *const MB_NAMES[] = {
++		"MusicBrainz Track Id", "MUSICBRAINZ_TRACKID", "MusicBrainz Album Id", "MUSICBRAINZ_ALBUMID", "MusicBrainz Release Group Id", "MUSICBRAINZ_RELEASEGROUPID", "MusicBrainz Release Track Id", "MUSICBRAINZ_RELEASETRACKID", "MusicBrainz Artist Id", "MUSICBRAINZ_ARTISTID",
++	};
++	for (size_t i = 0; i < sizeof(MB_NAMES) / sizeof(MB_NAMES[0]); i++) {
++		if ((value = mp4_tag_freeform(m, MB_NAMES[i])) != NULL && value[0]) {
++			mbid_field(out, MB_NAMES[i], value, strlen(value));
++		}
++	}
++
+ 	mp4_close(m);
+ }
+ 
+diff --git a/sonix-player/src/system/library/metadata.h b/sonix-player/src/system/library/metadata.h
+index ddb475804b..5018bc13a3 100644
+--- a/sonix-player/src/system/library/metadata.h
++++ b/sonix-player/src/system/library/metadata.h
+@@ -2,6 +2,45 @@
+ #define METADATA_H
+ 
+ #include <stdbool.h>
++#include <stddef.h>
++
++// A MusicBrainz identifier: a UUID in its canonical text form, 36 characters
++// of lower-case hex and dashes, plus the terminator.
++#define METADATA_MBID_SIZE 37
++
++// The artists credited on a track, as many as are kept. A collaboration rarely
++// credits more; the ones past this are left out rather than cut in half.
++#define METADATA_MBID_ARTISTS_MAX 4
++
++// The MusicBrainz identifiers a tagger such as Picard writes, for the
++// scrobblers: with them ListenBrainz knows which recording was played instead
++// of guessing it from the artist and the title. Every field is "" when the file
++// does not carry it, and only ever holds a well-formed UUID -- a malformed tag
++// is dropped here rather than sent, because ListenBrainz refuses a listen with
++// a bad identifier in it.
++//
++// The names, by tag format (the same five in each):
++//
++//   Vorbis, APE        MUSICBRAINZ_TRACKID ... MUSICBRAINZ_RELEASETRACKID
++//   ID3v2 TXXX, MP4    "MusicBrainz Track Id" ... "MusicBrainz Release Track Id"
++//                      (Picard), or the Vorbis names (ffmpeg, when it converts)
++//   ID3v2 UFID         owner "http://musicbrainz.org": the recording
++//
++// Note the old naming: the tag called "Track Id" holds the RECORDING, and the
++// track (the recording's place on one release) is "Release Track Id".
++typedef struct {
++	char recording[METADATA_MBID_SIZE];							 // MUSICBRAINZ_TRACKID, UFID
++	char release[METADATA_MBID_SIZE];							 // MUSICBRAINZ_ALBUMID
++	char release_group[METADATA_MBID_SIZE];						 // MUSICBRAINZ_RELEASEGROUPID
++	char track[METADATA_MBID_SIZE];								 // MUSICBRAINZ_RELEASETRACKID
++	char artists[METADATA_MBID_ARTISTS_MAX][METADATA_MBID_SIZE]; // MUSICBRAINZ_ARTISTID
++	int artist_count;
++} metadata_mbids_t;
++
++// Whether `len` bytes at `s` are exactly one UUID (either case), and if so its
++// canonical lower-case form into `out` (METADATA_MBID_SIZE bytes) when `out` is
++// not NULL.
++bool metadata_mbid_parse(const char *s, size_t len, char *out);
+ 
+ typedef struct {
+ 	char title[256];
+@@ -40,6 +79,9 @@ typedef struct {
+ 	float album_gain_db;
+ 	float track_peak; // 0 when the file does not say
+ 	float album_peak;
++
++	// The MusicBrainz identifiers, for scrobbling. See metadata_mbids_t.
++	metadata_mbids_t mbids;
+ } song_metadata_t;
+ 
+ // Reads whatever tag metadata is available for the file (ID3v1/ID3v2 for MP3,
+diff --git a/sonix-player/src/system/library/playcount.c b/sonix-player/src/system/library/playcount.c
+index 1642170065..438122a1a7 100644
+--- a/sonix-player/src/system/library/playcount.c
++++ b/sonix-player/src/system/library/playcount.c
+@@ -52,8 +52,12 @@ static struct {
+ 	char artist[FIELD_MAX];
+ 	char title[FIELD_MAX];
+ 	char album[FIELD_MAX];
++	metadata_mbids_t mbids;
+ } play;
+ 
++// What a play that is not on offer hands out: nothing at all.
++static const metadata_mbids_t no_mbids;
++
+ static double boot_seconds(void) {
+ 	struct timespec ts;
+ #ifdef CLOCK_BOOTTIME
+@@ -95,6 +99,7 @@ static void start_play(const char *file, double position, bool skip, double t) {
+ 	play.real_start = now >= CLOCK_VALID_AFTER ? now : 0;
+ 	play.duration = 0;
+ 	play.artist[0] = play.title[0] = play.album[0] = '\0';
++	memset(&play.mbids, 0, sizeof(play.mbids));
+ }
+ 
+ // The tags can come in after the file has started; they are taken once, when
+@@ -111,6 +116,7 @@ static void take_tags(void) {
+ 	copy_field(play.artist, m->artist[0] ? m->artist : m->album_artist);
+ 	copy_field(play.title, m->title);
+ 	copy_field(play.album, m->album);
++	play.mbids = m->mbids;
+ }
+ 
+ static void tick_cb(lv_timer_t *timer) {
+@@ -172,6 +178,7 @@ static void tick_cb(lv_timer_t *timer) {
+ 		.artist = live ? play.artist : "",
+ 		.title = live ? play.title : "",
+ 		.album = live ? play.album : "",
++		.mbids = live ? &play.mbids : &no_mbids,
+ 	};
+ 	if (lastfm) {
+ 		lastfm_note_play(&now);
+diff --git a/sonix-player/src/system/library/playcount.h b/sonix-player/src/system/library/playcount.h
+index 3355e6ae79..ac14315c68 100644
+--- a/sonix-player/src/system/library/playcount.h
++++ b/sonix-player/src/system/library/playcount.h
+@@ -3,6 +3,8 @@
+ 
+ #include <stdbool.h>
+ 
++#include "src/system/library/metadata.h"
++
+ // ---------------------------------------------------------------------------
+ // Following what is played: the one place that decides when a play starts and
+ // when it has been listened to long enough to count.
+@@ -32,6 +34,9 @@ typedef struct {
+ 	const char *artist;
+ 	const char *title;
+ 	const char *album;
++	// The file's MusicBrainz identifiers, empty fields when it has none or
++	// while the tags are not in yet. Never NULL.
++	const metadata_mbids_t *mbids;
+ } playcount_play_t;
+ 
+ // Starts the once-a-second timer. GUI thread, after lv_init() and the audio.
+diff --git a/sonix-player/src/system/listenbrainz/listenbrainz.c b/sonix-player/src/system/listenbrainz/listenbrainz.c
+index ae4cc8d48a..727a99d562 100644
+--- a/sonix-player/src/system/listenbrainz/listenbrainz.c
++++ b/sonix-player/src/system/listenbrainz/listenbrainz.c
+@@ -46,6 +46,7 @@ typedef struct {
+ 	char artist[FIELD_MAX];
+ 	char title[FIELD_MAX];
+ 	char album[FIELD_MAX];
++	metadata_mbids_t mbids; // sent in additional_info when the file has them
+ } play_t;
+ 
+ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -207,18 +208,51 @@ static void queue_unescape(const char *from, const char *to, char *out) {
+ 	out[n] = '\0';
+ }
+ 
++// The MusicBrainz identifiers on a queued line: five more fields after the
++// album -- recording, release, release group, track, then the artists joined by
++// commas -- each empty when unknown. A line for a file without any has none of
++// them, so it reads the same in a player from before they were kept.
++#define QUEUE_FIELDS 5
++#define QUEUE_MBID_FIELDS 5
++
++static bool mbids_any(const metadata_mbids_t *mb) { return mb->recording[0] || mb->release[0] || mb->release_group[0] || mb->track[0] || mb->artist_count > 0; }
++
++static void queue_mbid_parse(const char *from, const char *to, char *out) {
++	if (!metadata_mbid_parse(from, (size_t)(to - from), out))
++		out[0] = '\0';
++}
++
++static void queue_mbids_parse(const char *const *field, const char *const *end, metadata_mbids_t *mb) {
++	queue_mbid_parse(field[0], end[0], mb->recording);
++	queue_mbid_parse(field[1], end[1], mb->release);
++	queue_mbid_parse(field[2], end[2], mb->release_group);
++	queue_mbid_parse(field[3], end[3], mb->track);
++	for (const char *p = field[4]; p < end[4] && mb->artist_count < METADATA_MBID_ARTISTS_MAX;) {
++		const char *comma = memchr(p, ',', (size_t)(end[4] - p));
++		const char *stop = comma ? comma : end[4];
++		if (metadata_mbid_parse(p, (size_t)(stop - p), mb->artists[mb->artist_count]))
++			mb->artist_count++;
++		p = stop + 1;
++	}
++}
++
+ static bool queue_parse(const char *line, play_t *out) {
+-	const char *field[5];
+-	const char *end[5];
++	const char *field[QUEUE_FIELDS + QUEUE_MBID_FIELDS];
++	const char *end[QUEUE_FIELDS + QUEUE_MBID_FIELDS];
+ 	const char *p = line;
+-	for (int i = 0; i < 5; i++) {
+-		field[i] = p;
+-		const char *stop = i < 4 ? strchr(p, '\t') : p + strcspn(p, "\r\n");
+-		if (!stop)
+-			return false;
+-		end[i] = stop;
+-		p = stop + 1;
++	const char *line_end = line + strcspn(line, "\r\n");
++	int fields = 0;
++	while (fields < QUEUE_FIELDS + QUEUE_MBID_FIELDS) {
++		field[fields] = p;
++		const char *tab = memchr(p, '\t', (size_t)(line_end - p));
++		end[fields] = tab ? tab : line_end;
++		fields++;
++		if (!tab)
++			break;
++		p = tab + 1;
+ 	}
++	if (fields < QUEUE_FIELDS)
++		return false;
+ 
+ 	memset(out, 0, sizeof(*out));
+ 	char *num_end = NULL;
+@@ -231,6 +265,8 @@ static bool queue_parse(const char *line, play_t *out) {
+ 	queue_unescape(field[2], end[2], out->artist);
+ 	queue_unescape(field[3], end[3], out->title);
+ 	queue_unescape(field[4], end[4], out->album);
++	if (fields == QUEUE_FIELDS + QUEUE_MBID_FIELDS)
++		queue_mbids_parse(field + QUEUE_FIELDS, end + QUEUE_FIELDS, &out->mbids);
+ 	return out->artist[0] && out->title[0];
+ }
+ 
+@@ -289,6 +325,13 @@ static bool queue_append(const play_t *plays, int count, const char *name) {
+ 		queue_escape(f, plays[i].title);
+ 		fputc('\t', f);
+ 		queue_escape(f, plays[i].album);
++		const metadata_mbids_t *mb = &plays[i].mbids;
++		if (mbids_any(mb)) {
++			// Nothing to escape: a UUID is hex and dashes.
++			fprintf(f, "\t%s\t%s\t%s\t%s\t", mb->recording, mb->release, mb->release_group, mb->track);
++			for (int a = 0; a < mb->artist_count; a++)
++				fprintf(f, "%s%s", a ? "," : "", mb->artists[a]);
++		}
+ 		fputc('\n', f);
+ 	}
+ 	bool ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
+@@ -692,6 +735,37 @@ static void flush_pending(const char *name) {
+ 	pthread_mutex_unlock(&lock);
+ }
+ 
++// The MusicBrainz identifiers, inside additional_info, each only when the file
++// carried it. With recording_mbid ListenBrainz links the listen to the exact
++// recording instead of matching the text, which goes wrong easily: a record
++// filed under its label, a title in another script, a remaster. Every value is
++// a UUID metadata_mbid_parse() has already checked, so none needs escaping.
++static void mbid_json(text_t *t, const char *name, const char *mbid) {
++	if (!mbid[0])
++		return;
++	text_str(t, ",\"");
++	text_str(t, name);
++	text_str(t, "\":\"");
++	text_str(t, mbid);
++	text_str(t, "\"");
++}
++
++static void build_mbids_json(text_t *t, const metadata_mbids_t *mb) {
++	mbid_json(t, "recording_mbid", mb->recording);
++	mbid_json(t, "release_mbid", mb->release);
++	mbid_json(t, "release_group_mbid", mb->release_group);
++	mbid_json(t, "track_mbid", mb->track);
++	if (mb->artist_count > 0) {
++		text_str(t, ",\"artist_mbids\":[");
++		for (int i = 0; i < mb->artist_count; i++) {
++			text_str(t, i ? ",\"" : "\"");
++			text_str(t, mb->artists[i]);
++			text_str(t, "\"");
++		}
++		text_str(t, "]");
++	}
++}
++
+ // One listen. `listened_at` is left out for "playing_now", which must not
+ // carry it.
+ static void build_listen_json(text_t *t, const play_t *track, bool listened_at) {
+@@ -723,6 +797,7 @@ static void build_listen_json(text_t *t, const play_t *track, bool listened_at)
+ 		text_str(t, ",\"duration\":");
+ 		text_str(t, num);
+ 	}
++	build_mbids_json(t, &track->mbids);
+ 	text_str(t, "}}}");
+ }
+ 
+@@ -1085,6 +1160,7 @@ static void take_tags(const playcount_play_t *now) {
+ 	copy_field(play.track.artist, now->artist);
+ 	copy_field(play.track.title, now->title);
+ 	copy_field(play.track.album, now->album);
++	play.track.mbids = *now->mbids;
+ }
+ 
+ void listenbrainz_note_play(const playcount_play_t *now) {

@@ -49,7 +49,7 @@ void back_btn_player_below_bar(bool below);
 
 // True while the open player shows a loaded cover: the chevron sits on the
 // always-dark artwork backdrop, so it goes white regardless of the theme.
-void back_btn_over_cover(bool over_cover);
+void back_btn_over_cover(bool over_cover, bool light_cover);
 
 // The chevron in `color` while `screen` is the page on screen, for a page that
 // paints itself in a colour of its own and needs the arrow to stay readable on

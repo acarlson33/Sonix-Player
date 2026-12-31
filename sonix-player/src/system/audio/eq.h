@@ -86,10 +86,9 @@ extern const int eq_band_freq[EQ_BANDS];
 // separate engines.
 // ---------------------------------------------------------------------------
 
-// Ten is what a serious compensation curve needs (published AutoEq curves are
-// almost all 10-band) without the page turning into a list half a minute long
-// to scroll.
-#define PEQ_BANDS 10
+// 15 bands gives room for serious correction curves (AutoEq/Oratory-style)
+// while staying manageable in the UI.
+#define PEQ_BANDS 15
 
 #define PEQ_FREQ_MIN 20
 #define PEQ_FREQ_MAX 20000

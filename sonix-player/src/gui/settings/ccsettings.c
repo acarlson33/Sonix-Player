@@ -8,6 +8,7 @@
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
+#include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 
 lv_obj_t *ccsettings_screen;
@@ -80,6 +81,11 @@ static lv_point_t drag_from;
 
 static void refresh(void);
 static void refresh_async(void *unused);
+
+static void cover_toggle_cb(lv_event_t *e) {
+	config_set_bool("quickpanel", "show_cover", lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+	config_save();
+}
 
 // Where each part of the canvas starts. The second heading follows the first
 // list, so both move as buttons cross between them.
@@ -355,6 +361,12 @@ void ccsettings_init(gui_config_t *cfg) {
 	lv_obj_add_style(ccsettings_screen, &theme_style_screen, 0);
 
 	page = settingsrow_page(ccsettings_screen, cfg, "control_centre");
+
+	lv_obj_t *cover_sw = NULL;
+	settingsrow_toggle(page, "quickpanel_show_cover", &cover_sw, cover_toggle_cb);
+	if (config_get_bool("quickpanel", "show_cover", false)) {
+		lv_obj_add_state(cover_sw, LV_STATE_CHECKED);
+	}
 
 	int width = cfg->screen_width - 2 * cfg->padding;
 

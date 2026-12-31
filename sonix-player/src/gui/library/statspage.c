@@ -849,6 +849,7 @@ void statspage_init(gui_config_t *cfg) {
 		lv_obj_set_hidden(section_empty[k], true);
 		section_titles[k] =
 		    label(bodies[0], tr(kind_tags[k]), cfg->padding, 0, width - 125, &font_ui_24_bold, false);
+		lv_obj_set_hidden(section_titles[k], true);
 		a = surface(bodies[0], cfg->screen_width - cfg->padding - 110, 0, 110, 40);
 		section_links[k] = a;
 		lv_obj_set_style_bg_opa(a, LV_OPA_TRANSP, 0);
@@ -857,6 +858,7 @@ void statspage_init(gui_config_t *cfg) {
 		lv_obj_set_style_text_color(t, theme()->accent, 0);
 		lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_RIGHT, 0);
 		lv_obj_add_event_cb(a, see_all, LV_EVENT_CLICKED, (void *)(intptr_t)k);
+		lv_obj_set_hidden(section_links[k], true);
 	}
 	for (int i = 0; i < STATS_ROWS; i++) {
 		stats_row_t *r = &rows[i];

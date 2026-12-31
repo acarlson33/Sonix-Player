@@ -506,7 +506,6 @@ bool dsd_to_pcm(dsd_file_t *d) {
 	d->pcm_frames = 0;
 	d->pcm_read = 0;
 	history_clear(d);
-	printf("dsd: DSD%d filtered to PCM %d Hz (%d-byte filter)\n", d->multiple, PCM_RATE, taps);
 	return true;
 }
 
@@ -570,8 +569,6 @@ dsd_file_t *dsd_open(const char *path) {
 		return NULL;
 	}
 
-	printf("dsd: %s DSD%d %u Hz %d ch -> DoP %d Hz\n", d->planar ? "dsf" : "dff", d->multiple, d->rate,
-		   d->channels, d->out_rate);
 	return d;
 }
 

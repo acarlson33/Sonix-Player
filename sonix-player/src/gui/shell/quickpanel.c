@@ -35,6 +35,9 @@
 #include "src/system/audio/audio.h"
 #include "src/system/bluetooth/bluetooth.h"
 #include "src/system/core/config.h"
+#include "src/system/library/albumart.h"
+#include "src/gui/nowplaying/coverloader.h"
+#include "src/gui/nowplaying/cover.h"
 #include "src/system/playback/device_state.h"
 #include "src/system/core/lang.h"
 #include "src/system/library/library.h"
@@ -222,6 +225,12 @@ static bool press_dragged;
 // The now-playing card's widgets.
 static lv_obj_t *np_title;
 static lv_obj_t *np_artist;
+static lv_obj_t *np_cover;
+static lv_obj_t *np_info_row;
+static char np_cover_path[512];
+static bool np_cover_requested;
+static bool np_cover_has;
+static cover_image_t np_cover_img;
 static lv_obj_t *np_transport; // the row of buttons under them
 static lv_obj_t *np_play_btn;
 static lv_obj_t *np_play_icon;
@@ -299,6 +308,51 @@ static void refresh_now_playing_card(void) {
 	} else {
 		scrolltext_set(np_title, tr("quickpanel_no_track"));
 		scrolltext_set(np_artist, "");
+	}
+
+	// Optional cover art, like a phone control centre.
+	bool want_cover = config_get_bool("quickpanel", "show_cover", false);
+	const char *cover_src = (!state.live && state.current_file[0]) ? state.current_file : NULL;
+	if (!want_cover || !cover_src) {
+		if (np_cover_has) {
+			cover_free(&np_cover_img);
+			np_cover_has = false;
+		}
+		np_cover_path[0] = '\0';
+		np_cover_requested = false;
+		lv_image_set_src(np_cover, NULL);
+		lv_obj_set_hidden(np_cover, true);
+	} else {
+		if (strcmp(np_cover_path, cover_src) != 0) {
+			snprintf(np_cover_path, sizeof(np_cover_path), "%s", cover_src);
+			if (np_cover_has) {
+				cover_free(&np_cover_img);
+				np_cover_has = false;
+			}
+			lv_image_set_src(np_cover, NULL);
+			lv_obj_set_hidden(np_cover, true);
+			coverloader_request(COVERLOADER_QUICKPANEL, cover_src, 72);
+			np_cover_requested = true;
+		}
+		if (np_cover_requested) {
+			bool finished = false;
+			cover_image_t image;
+			if (coverloader_take(COVERLOADER_QUICKPANEL, &image, &finished)) {
+				np_cover_img = image;
+				np_cover_has = true;
+				np_cover_requested = false;
+				lv_image_set_src(np_cover, &np_cover_img.dsc);
+				lv_obj_set_hidden(np_cover, false);
+			} else if (finished) {
+				np_cover_requested = false;
+			}
+		}
+		lv_obj_set_hidden(np_cover, !np_cover_has);
+	}
+	{
+		bool show_cover = want_cover && cover_src && np_cover_has;
+		lv_obj_set_style_text_align(np_title, show_cover ? LV_TEXT_ALIGN_LEFT : LV_TEXT_ALIGN_CENTER, 0);
+		lv_obj_set_style_text_align(np_artist, show_cover ? LV_TEXT_ALIGN_LEFT : LV_TEXT_ALIGN_CENTER, 0);
 	}
 
 	// A live stream cannot be paused, so on a radio the button becomes the stop
@@ -2241,12 +2295,41 @@ void quickpanel_init(gui_config_t *cfg) {
 	lv_obj_set_style_pad_gap(np_card, 6, 0);
 	lv_obj_add_event_cb(np_card, np_card_clicked_cb, LV_EVENT_CLICKED, NULL);
 
+	np_info_row = lv_obj_create(np_card);
+	lv_obj_set_size(np_info_row, lv_pct(100), LV_SIZE_CONTENT);
+	lv_obj_set_style_bg_opa(np_info_row, 0, 0);
+	lv_obj_set_style_border_width(np_info_row, 0, 0);
+	lv_obj_set_style_pad_all(np_info_row, 0, 0);
+	lv_obj_set_style_pad_gap(np_info_row, 12, 0);
+	lv_obj_set_scrollable(np_info_row, false);
+	lv_obj_set_flex_flow(np_info_row, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(np_info_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+	np_cover = lv_image_create(np_info_row);
+	lv_obj_set_size(np_cover, 72, 72);
+	lv_obj_set_style_radius(np_cover, 10, 0);
+	lv_obj_set_style_clip_corner(np_cover, true, 0);
+	lv_obj_set_style_bg_opa(np_cover, LV_OPA_TRANSP, 0);
+	lv_obj_set_scrollable(np_cover, false);
+	lv_obj_set_hidden(np_cover, true);
+
+	lv_obj_t *text_col = lv_obj_create(np_info_row);
+	lv_obj_set_flex_grow(text_col, 1);
+	lv_obj_set_height(text_col, LV_SIZE_CONTENT);
+	lv_obj_set_style_bg_opa(text_col, 0, 0);
+	lv_obj_set_style_border_width(text_col, 0, 0);
+	lv_obj_set_style_pad_all(text_col, 0, 0);
+	lv_obj_set_style_pad_gap(text_col, 4, 0);
+	lv_obj_set_scrollable(text_col, false);
+	lv_obj_set_flex_flow(text_col, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(text_col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+
 	// Title and artist are centred and scroll when too long, the same treatment
 	// as the player's now-playing lines. Each is exactly one line of its own
 	// font high: a scrolling label shorter than its text scrolls it upwards
 	// instead of sideways, which is what a fixed height did to the artist as
 	// soon as the text size was Large.
-	np_title = lv_label_create(np_card);
+	np_title = lv_label_create(text_col);
 	lv_obj_set_width(np_title, lv_pct(100));
 	lv_obj_set_height(np_title, lv_font_get_line_height(&font_ui_26));
 	lv_obj_add_style(np_title, &theme_style_text, 0);
@@ -2254,7 +2337,7 @@ void quickpanel_init(gui_config_t *cfg) {
 	lv_obj_set_style_text_align(np_title, LV_TEXT_ALIGN_CENTER, 0);
 	scrolltext_apply(np_title);
 
-	np_artist = lv_label_create(np_card);
+	np_artist = lv_label_create(text_col);
 	lv_obj_set_width(np_artist, lv_pct(100));
 	lv_obj_set_height(np_artist, lv_font_get_line_height(&font_ui_22));
 	lv_obj_add_style(np_artist, &theme_style_text_dim, 0);

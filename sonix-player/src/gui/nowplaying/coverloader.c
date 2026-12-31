@@ -7,6 +7,114 @@
 #include "src/system/device/power.h"
 #include "src/system/core/utils.h"
 
+#include <stdlib.h>
+
+#define COVER_CACHE_MAX 32
+#define COVER_CACHE_MAX_BYTES (1024 * 1024)
+
+typedef struct {
+	char path[512];
+	uint64_t source_id;
+	int size;
+	int share_w, share_h;
+	bool valid;
+	bool found;
+	uint32_t use;
+	cover_image_t image; /* owned */
+} cover_cache_entry_t;
+
+static cover_cache_entry_t cover_cache[COVER_CACHE_MAX];
+static uint32_t cover_cache_use;
+
+static bool cover_clone(const cover_image_t *src, cover_image_t *out) {
+	memset(out, 0, sizeof(*out));
+	if (!src || !src->pixels || src->dsc.data_size == 0) return false;
+	out->pixels = (uint8_t *)malloc(src->dsc.data_size);
+	if (!out->pixels) return false;
+	memcpy(out->pixels, src->pixels, src->dsc.data_size);
+	out->dsc = src->dsc;
+	out->dsc.data = out->pixels;
+	out->has_tone = src->has_tone;
+	out->tone = src->tone;
+	out->tone_luma = src->tone_luma;
+	out->tone_light = src->tone_light;
+	return true;
+}
+
+static cover_cache_entry_t *cover_cache_find_locked(const char *path, int size, int share_w, int share_h) {
+	for (int i = 0; i < COVER_CACHE_MAX; i++) {
+		cover_cache_entry_t *e = &cover_cache[i];
+		if (!e->valid) continue;
+		if (e->size == size && e->share_w == share_w && e->share_h == share_h && strcmp(e->path, path) == 0)
+			return e;
+	}
+	return NULL;
+}
+
+static cover_cache_entry_t *cover_cache_find_source_locked(uint64_t source_id, int size, int share_w, int share_h) {
+	if (source_id == 0) return NULL;
+	for (int i = 0; i < COVER_CACHE_MAX; i++) {
+		cover_cache_entry_t *e = &cover_cache[i];
+		if (!e->valid) continue;
+		if (e->source_id == source_id && e->size == size && e->share_w == share_w && e->share_h == share_h)
+			return e;
+	}
+	return NULL;
+}
+
+static void cover_cache_trim_locked(void) {
+	size_t total = 0;
+	int valid_count = 0;
+	for (int i = 0; i < COVER_CACHE_MAX; i++) {
+		if (!cover_cache[i].valid) continue;
+		valid_count++;
+		total += cover_cache[i].image.dsc.data_size;
+	}
+	while (valid_count > 0 && (valid_count > COVER_CACHE_MAX || total > COVER_CACHE_MAX_BYTES)) {
+		int victim = -1;
+		for (int i = 0; i < COVER_CACHE_MAX; i++) {
+			if (!cover_cache[i].valid) continue;
+			if (victim < 0 || cover_cache[i].use < cover_cache[victim].use) victim = i;
+		}
+		if (victim < 0) break;
+		total -= cover_cache[victim].image.dsc.data_size;
+		cover_free(&cover_cache[victim].image);
+		memset(&cover_cache[victim], 0, sizeof(cover_cache[victim]));
+		valid_count--;
+	}
+}
+
+static void cover_cache_put_locked(const char *path, uint64_t source_id, int size, int share_w, int share_h, const cover_image_t *img) {
+	if (!path || !img || !img->pixels) return;
+	cover_cache_entry_t *e = cover_cache_find_locked(path, size, share_w, share_h);
+	if (!e) e = cover_cache_find_source_locked(source_id, size, share_w, share_h);
+	if (!e) {
+		for (int i = 0; i < COVER_CACHE_MAX; i++) { if (!cover_cache[i].valid) { e = &cover_cache[i]; break; } }
+	}
+	if (!e) {
+		/* evict oldest */
+		int victim = 0;
+		for (int i = 1; i < COVER_CACHE_MAX; i++) if (cover_cache[i].use < cover_cache[victim].use) victim = i;
+		e = &cover_cache[victim];
+		cover_free(&e->image);
+		memset(e, 0, sizeof(*e));
+	} else {
+		cover_free(&e->image);
+		memset(e, 0, sizeof(*e));
+	}
+	snprintf(e->path, sizeof(e->path), "%s", path);
+	e->source_id = source_id;
+	e->size = size; e->share_w = share_w; e->share_h = share_h;
+	if (cover_clone(img, &e->image)) {
+		e->valid = true;
+		e->found = true;
+		e->use = ++cover_cache_use;
+	} else {
+		memset(e, 0, sizeof(*e));
+	}
+	cover_cache_trim_locked();
+}
+
 // One slot's worth of state. `generation` is what makes abandoning safe: the
 // worker records the generation it started with and throws its result away if
 // the slot has been asked for something else in the meantime.
@@ -247,6 +355,33 @@ static void *worker(void *arg) {
 		int share_w = slot->share_w, share_h = slot->share_h;
 		uint32_t generation = slot->generation;
 
+		/* Coalesce: another slot may have filled RAM cache while this waited. */
+		cover_cache_entry_t *cached = cover_cache_find_locked(path, size, share_w, share_h);
+		uint64_t source_id = 0;
+		if (!cached && share_w == 0) {
+			pthread_mutex_unlock(&lock);
+			source_id = cover_source_id(path);
+			pthread_mutex_lock(&lock);
+			if (slot->generation != generation) { slot->running = false; pthread_mutex_unlock(&lock); continue; }
+			cached = cover_cache_find_source_locked(source_id, size, share_w, share_h);
+			if (!cached) cached = cover_cache_find_locked(path, size, share_w, share_h);
+		}
+		if (cached && cached->found) {
+			cover_image_t cached_img;
+			if (cover_clone(&cached->image, &cached_img)) {
+				cached->use = ++cover_cache_use;
+				slot->pending = false;
+				slot->running = false;
+				slot->done = true;
+				slot->found = true;
+				slot->image = cached_img;
+				slot->image.dsc.data = slot->image.pixels;
+				pthread_mutex_unlock(&lock);
+				continue;
+			}
+			cover_free(&cached_img);
+		}
+
 		slot->pending = false;
 		slot->running = true;
 		pthread_mutex_unlock(&lock);
@@ -254,9 +389,28 @@ static void *worker(void *arg) {
 		cover_image_t image;
 		bool found = share_w > 0 ? cover_load_shared(path, share_w, share_h, size, &image)
 								  : cover_thumb_load(path, false, size, &image);
+		if (!found && share_w > 0) {
+			/* fallback: shared/player-sized path can miss cases thumb loader handles */
+			found = cover_thumb_load(path, false, size, &image);
+		}
+		if (!found) {
+			/* last resort: folder art by parent dir (album/folder paths) */
+			char dir[512]; snprintf(dir, sizeof(dir), "%s", path);
+			char *slash = strrchr(dir, '/');
+			if (slash && slash != dir) { *slash = '\0'; found = cover_thumb_load(dir, true, size, &image); }
+		}
 
 		pthread_mutex_lock(&lock);
 		slot->running = false;
+		uint64_t sid = source_id;
+		if (found && sid == 0 && share_w == 0) {
+			pthread_mutex_unlock(&lock);
+			sid = cover_source_id(path);
+			pthread_mutex_lock(&lock);
+		}
+		if (found) {
+			cover_cache_put_locked(path, sid, size, share_w, share_h, &image);
+		}
 
 		if (slot->generation != generation) {
 			// The row moved on during the decode. Nobody wants this.
@@ -271,6 +425,33 @@ static void *worker(void *arg) {
 				// The descriptor points into its own pixel buffer, which has
 				// not moved; only the struct describing it was copied.
 				slot->image.dsc.data = slot->image.pixels;
+			}
+		}
+
+		/* Fan out: satisfy other pending slots waiting for same key/path. */
+		if (found) {
+			cover_cache_entry_t *ce = cover_cache_find_locked(path, size, share_w, share_h);
+			if (!ce) ce = cover_cache_find_source_locked(sid, size, share_w, share_h);
+			if (ce && ce->found) {
+				for (int j = 0; j < COVERLOADER_SLOTS; j++) {
+					slot_t *s2 = &slots[j];
+					if (j == index || s2->running || !s2->pending) continue;
+					if (s2->size != size || s2->share_w != share_w || s2->share_h != share_h) continue;
+					if (strcmp(s2->path, path) != 0) {
+						/* different path but maybe same album art; let worker coalesce via source-id */
+						continue;
+					}
+					cover_image_t img2;
+					if (cover_clone(&ce->image, &img2)) {
+						s2->pending = false;
+						s2->done = true;
+						s2->found = true;
+						s2->image = img2;
+						s2->image.dsc.data = s2->image.pixels;
+					} else {
+						cover_free(&img2);
+					}
+				}
 			}
 		}
 		pthread_mutex_unlock(&lock);
@@ -358,13 +539,25 @@ void coverloader_request(int slot_index, const char *path, int size) {
 		return;
 	}
 	discard(slot);
-
 	snprintf(slot->path, sizeof(slot->path), "%s", path);
 	slot->size = size;
 	slot->share_w = 0;
 	slot->share_h = 0;
-	slot->pending = true;
 
+	cover_cache_entry_t *cached = cover_cache_find_locked(path, size, 0, 0);
+	if (cached && cached->found) {
+		if (cover_clone(&cached->image, &slot->image)) {
+			cached->use = ++cover_cache_use;
+			slot->done = true;
+			slot->found = true;
+			pthread_mutex_unlock(&lock);
+			return;
+		}
+		cover_free(&slot->image);
+		memset(&slot->image, 0, sizeof(slot->image));
+	}
+
+	slot->pending = true;
 	pthread_cond_signal(&wakeup);
 	pthread_mutex_unlock(&lock);
 }
@@ -387,6 +580,20 @@ void coverloader_request_shared(int slot_index, const char *path, int size, int 
 	slot->size = size;
 	slot->share_w = player_w;
 	slot->share_h = player_h;
+
+	cover_cache_entry_t *cached = cover_cache_find_locked(path, size, player_w, player_h);
+	if (cached && cached->found) {
+		if (cover_clone(&cached->image, &slot->image)) {
+			cached->use = ++cover_cache_use;
+			slot->done = true;
+			slot->found = true;
+			pthread_mutex_unlock(&lock);
+			return;
+		}
+		cover_free(&slot->image);
+		memset(&slot->image, 0, sizeof(slot->image));
+	}
+
 	slot->pending = true;
 
 	pthread_cond_signal(&wakeup);
@@ -400,6 +607,15 @@ void coverloader_release(int slot_index) {
 
 	pthread_mutex_lock(&lock);
 	discard(&slots[slot_index]);
+	pthread_mutex_unlock(&lock);
+}
+
+void coverloader_release_range(int base, int count) {
+	if (base < 0 || count <= 0) return;
+	int end = base + count;
+	if (end > COVERLOADER_SLOTS) end = COVERLOADER_SLOTS;
+	pthread_mutex_lock(&lock);
+	for (int i = base; i < end; i++) discard(&slots[i]);
 	pthread_mutex_unlock(&lock);
 }
 

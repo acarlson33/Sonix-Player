@@ -9,9 +9,9 @@
 // this player there are two switches instead, both written to the PMIC over
 // I2C (bus 0, address 0x34):
 //
-//   * the charge limit: target voltage 4.20 V instead of the stock 4.40 V
-//     (REG64h). The charge tapers off and ends on its own at the lower
-//     ceiling, around 80%; the charger itself is never switched off.
+//   * the charge limit: target voltage (REG64h). Lowering the ceiling stops
+//     the charge earlier (e.g. 4.20V ~80%, 4.35V ~95%) instead of the stock
+//     4.40V. The charger itself is never switched off.
 //   * the current limit: charge current at most 500 mA (REG62h). Never raises
 //     a current that is already lower.
 //
@@ -23,9 +23,10 @@
 // Decides which controls the Power page shows.
 bool axpcharge_applies(void);
 
-// Applies both switches at once. Does nothing where axpcharge_applies() is
-// false.
-void axpcharge_set(bool limit_voltage, bool limit_current);
+// Applies both switches at once. voltage_target is REG64h[2:0] (2=4.10V,
+// 3=4.20V, 4=4.35V, 5=4.40V); 0 means stock. Does nothing where
+// axpcharge_applies() is false.
+void axpcharge_set(uint8_t voltage_target, bool limit_current);
 
 // Re-asserts the switches, at most every few seconds. Called from the power
 // tick.

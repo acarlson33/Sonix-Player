@@ -250,6 +250,11 @@ static void h24_toggle_cb(lv_event_t *e) {
 	topbar_refresh_clock(); // the bar above changes along with the rollers
 }
 
+static void h24_row_cb(lv_event_t *e) {
+	(void)e;
+	if (h24_switch) lv_obj_send_event(h24_switch, LV_EVENT_CLICKED, NULL);
+}
+
 // ---------------------------------------------------------------------------
 // The time zone
 //
@@ -1193,6 +1198,7 @@ void timeset_init(gui_config_t *cfg) {
 	lv_obj_set_style_pad_hor(h24_card, 20, 0);
 	lv_obj_set_style_pad_ver(h24_card, 16, 0);
 	lv_obj_set_scrollable(h24_card, false);
+	lv_obj_add_flag(h24_card, LV_OBJ_FLAG_CLICKABLE);
 	lv_obj_set_flex_flow(h24_card, LV_FLEX_FLOW_ROW);
 	lv_obj_set_flex_align(h24_card, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
@@ -1205,6 +1211,8 @@ void timeset_init(gui_config_t *cfg) {
 	if (clock_use_24h()) {
 		lv_obj_add_state(h24_switch, LV_STATE_CHECKED);
 	}
+	/* tap-anywhere row toggle */
+	lv_obj_add_event_cb(h24_card, h24_row_cb, LV_EVENT_CLICKED, NULL);
 
 	lv_obj_t *confirm = lv_btn_create(content);
 	confirm_btn = confirm;

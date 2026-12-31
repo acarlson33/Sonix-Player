@@ -296,7 +296,7 @@ static const char *const SORT_INDEXES[] = {
 // player killed. Fifty rows is frequent enough that the index on disk is never
 // far behind what the counter says, and each commit is followed by handing the
 // page cache back.
-#define SCAN_COMMIT_EVERY 50
+#define SCAN_COMMIT_EVERY 250
 
 // Deepest directory nesting the walk will follow. Guards against a symlink
 // loop turning into an infinite scan.
@@ -310,7 +310,7 @@ static const char *const SORT_INDEXES[] = {
 
 // How often the scan logs a line with the free memory. If it ever dies partway
 // through, the log says where it got to and how much RAM was left.
-#define SCAN_LOG_EVERY 200
+#define SCAN_LOG_EVERY 500
 
 static sqlite3 *db;
 static pthread_mutex_t db_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2286,6 +2286,7 @@ bool library_track_audio(const char *path, library_track_audio_t *out) {
 		return false;
 	}
 	memset(out, 0, sizeof(*out));
+	out->duration_sec = -1;
 	if (!path || !path[0]) {
 		return false;
 	}
@@ -2318,6 +2319,9 @@ bool library_track_audio(const char *path, library_track_audio_t *out) {
 	out->lossy = out->quality == LIBRARY_QUALITY_LOSSY;
 	out->dsd = format == FORMAT_DSD;
 	format_name(format, out->rate, out->format, sizeof(out->format));
+	if (duration > 0) {
+		out->duration_sec = duration;
+	}
 	// The average over the whole file, tags and cover included. A track of a
 	// CUE sheet is a slice of a bigger file whose length is not stored, so it
 	// has none.
@@ -2984,6 +2988,7 @@ struct library_index {
 
 	int32_t *rows;
 	int count;
+	int refcount;
 
 	int buckets[LIBRARY_INDEX_BUCKETS];
 	bool buckets_valid;
@@ -3326,6 +3331,7 @@ library_index_t *library_index_open(library_list_t kind, library_filter_t filter
 	if (!ix) {
 		return NULL;
 	}
+	ix->refcount = 1;
 	ix->kind = kind;
 	ix->filter = filter;
 	ix->order = order;
@@ -3572,6 +3578,13 @@ int library_index_window(const library_index_t *ix, int offset, int count, libra
 	return delivered;
 }
 
+library_index_t *library_index_retain(library_index_t *ix) {
+	if (ix) {
+		__atomic_add_fetch(&ix->refcount, 1, __ATOMIC_RELAXED);
+	}
+	return ix;
+}
+
 library_index_t *library_index_clone(const library_index_t *ix) {
 	if (!ix) {
 		return NULL;
@@ -3581,6 +3594,7 @@ library_index_t *library_index_clone(const library_index_t *ix) {
 		return NULL;
 	}
 	*copy = *ix;
+	copy->refcount = 1;
 	copy->rows = NULL;
 	if (ix->count > 0) {
 		copy->rows = malloc((size_t)ix->count * sizeof(*copy->rows));
@@ -3730,6 +3744,9 @@ int library_index_find_name(const library_index_t *ix, const char *name) {
 
 void library_index_close(library_index_t *ix) {
 	if (!ix) {
+		return;
+	}
+	if (__atomic_sub_fetch(&ix->refcount, 1, __ATOMIC_ACQ_REL) > 0) {
 		return;
 	}
 	free(ix->rows);
@@ -4157,6 +4174,13 @@ void library_set_split_artists(bool on) {
 	config_save();
 }
 
+bool library_artist_split_primary(void) { return config_get_bool("library", "artist_split_primary", false); }
+
+void library_set_artist_split_primary(bool on) {
+	config_set_bool("library", "artist_split_primary", on);
+	config_save();
+}
+
 unsigned library_artist_separators(void) {
 	return (unsigned)config_get_int("library", "artist_separators", ARTIST_SEPARATORS_DEFAULT);
 }
@@ -4170,6 +4194,13 @@ bool library_split_genres(void) { return config_get_bool("library", "split_genre
 
 void library_set_split_genres(bool on) {
 	config_set_bool("library", "split_genres", on);
+	config_save();
+}
+
+bool library_genre_split_primary(void) { return config_get_bool("library", "genre_split_primary", false); }
+
+void library_set_genre_split_primary(bool on) {
+	config_set_bool("library", "genre_split_primary", on);
 	config_save();
 }
 
@@ -4222,6 +4253,8 @@ typedef struct {
 	unsigned artist_separators;		  // 0: artists are not split
 	unsigned album_artist_separators; // 0: album artists are not split
 	unsigned genre_separators;		  // 0: genres are not split
+	bool artist_primary_only;		  // keep only the first split artist
+	bool genre_primary_only;		  // keep only the first split genre
 	char **exceptions;
 	int exception_count;
 	bool join_albums;
@@ -4240,8 +4273,10 @@ static void rules_load(scan_rules_t *r) {
 	r->exceptions = NULL;
 	r->exception_count = 0;
 	r->artist_separators = library_split_artists() ? library_artist_separators() : 0;
+	r->artist_primary_only = library_split_artists() && library_artist_split_primary();
 	r->album_artist_separators = r->artist_separators && library_split_album_artists() ? r->artist_separators : 0;
 	r->genre_separators = library_split_genres() ? library_genre_separators() : 0;
+	r->genre_primary_only = library_split_genres() && library_genre_split_primary();
 	if (r->artist_separators) {
 		r->exceptions = library_artist_exceptions(&r->exception_count);
 	}
@@ -4264,8 +4299,9 @@ static void rules_signature(const scan_rules_t *r, char *out, size_t size) {
 	if (r->album_artist_separators) {
 		snprintf(album_artists, sizeof(album_artists), "/b%u", r->album_artist_separators);
 	}
-	snprintf(out, size, "a%u/g%u/j%d/x%08x%s", r->artist_separators, r->genre_separators, r->join_albums ? 1 : 0,
-			 r->artist_separators ? (unsigned)hash : 0u, album_artists);
+	snprintf(out, size, "a%u/g%u/j%d/x%08x/p%d%d%s", r->artist_separators, r->genre_separators,
+			 r->join_albums ? 1 : 0, r->artist_separators ? (unsigned)hash : 0u,
+			 r->artist_primary_only ? 1 : 0, r->genre_primary_only ? 1 : 0, album_artists);
 }
 
 // With db_lock held.
@@ -4502,7 +4538,11 @@ static int split_names(const char *text, unsigned separators, char *const *excep
 		}
 	}
 	free(parts);
-	return written > 1 ? written : 0;
+	if (written <= 0) return 0;
+	if (written > 1) return written;
+	/* One name kept: only a real split result when a separator was found
+	 * (e.g. primary-only mode kept the first of several names). */
+	return count > 1 ? 1 : 0;
 }
 
 // The statements a scan runs over and over. Prepared once when the scan starts
@@ -4623,11 +4663,11 @@ static void link_insert(sqlite3_stmt *stmt, const char *path, const char *name) 
 }
 
 // The lookup row for a tag, or for each name it splits into, with a link row
-// per name.
+// per name. Primary-only keeps just the first split name.
 static void lookup_names(sqlite3_stmt *lookup, sqlite3_stmt *link, const char *path, const char *value,
-						 unsigned separators, char *const *exceptions, int exception_count) {
+						 unsigned separators, char *const *exceptions, int exception_count, bool primary_only) {
 	char names[SPLIT_MAX][SPLIT_NAME_MAX];
-	int count = split_names(value, separators, exceptions, exception_count, names, SPLIT_MAX);
+	int count = split_names(value, separators, exceptions, exception_count, names, primary_only ? 1 : SPLIT_MAX);
 	if (count == 0) {
 		run_lookup(lookup, value);
 		return;
@@ -4720,10 +4760,10 @@ static void insert_track(const char *path, const char *filename, const song_meta
 
 	run_lookup(stmt_album, tags->album);
 	lookup_names(stmt_artist, stmt_artist_link, path, tags->artist, rules.artist_separators, rules.exceptions,
-				 rules.exception_count);
-	lookup_names(stmt_genre, stmt_genre_link, path, tags->genre, rules.genre_separators, NULL, 0);
+				 rules.exception_count, rules.artist_primary_only);
+	lookup_names(stmt_genre, stmt_genre_link, path, tags->genre, rules.genre_separators, NULL, 0, rules.genre_primary_only);
 	lookup_names(stmt_album_artist, stmt_album_artist_link, path, album_artist, rules.album_artist_separators,
-				 rules.exceptions, rules.exception_count);
+				 rules.exceptions, rules.exception_count, rules.artist_primary_only);
 
 	// And the album as this player lists it: its name and whose it is.
 	if (stmt_album_group && tags->album[0]) {
@@ -5010,9 +5050,8 @@ static void scan_indexed(const char *path, const char *name, const song_metadata
 
 	if (scan_found % SCAN_COMMIT_EVERY == 0) {
 		bool ok = exec("COMMIT");
-		// Give the pages back rather than letting the cache grow to
-		// its limit and stay there for the rest of the scan.
-		sqlite3_db_release_memory(db);
+		// Give pages back occasionally, not every commit (extra work on slow storage).
+		if ((scan_found / SCAN_COMMIT_EVERY) % 4 == 0) sqlite3_db_release_memory(db);
 		ok = exec("BEGIN") && ok;
 		// A card that has stopped taking writes -- the usual reason a
 		// commit fails -- will not start again on the next thousand
@@ -5251,7 +5290,7 @@ static bool scan_cue_sheet(const char *path, const struct stat *st) {
 		cue_state_put(path, st, cue->audio_path);
 		pthread_mutex_unlock(&db_lock);
 	}
-	printf("library: %s holds %d tracks\n", path, cue->track_count);
+	(void)path;
 	bool indexed = cue->track_count > 0;
 	free(cue);
 	return indexed;
@@ -5262,8 +5301,11 @@ static void scan_one_file(const char *child, const char *name, const struct stat
 	// file the player was on when it died, and by then no code here runs.
 	crumb_set(child);
 	if (scan_log_files) {
-		printf("library: reading %s\n", child);
-		fflush(stdout);
+		static unsigned scan_log_n;
+		if (++scan_log_n % 500 == 0) {
+			printf("library: reading %s\n", child);
+			fflush(stdout);
+		}
 	}
 
 	if (cue_is_sheet(name)) {
@@ -6912,7 +6954,7 @@ static void update_run(void) {
 // Rebuilds one side: the names of `column` of MEDIA_TABLE through `lookup`,
 // and `link_table`.
 static void relink(const char *column, const char *link_table, sqlite3_stmt **lookup, unsigned separators,
-				   char *const *exceptions, int exception_count) {
+				   char *const *exceptions, int exception_count, bool primary_only) {
 	char sql[200];
 	snprintf(sql, sizeof(sql), "SELECT DISTINCT %s FROM MEDIA_TABLE WHERE %s <> ''", column, column);
 	int count = 0;
@@ -6928,7 +6970,7 @@ static void relink(const char *column, const char *link_table, sqlite3_stmt **lo
 		sqlite3_stmt *link = NULL;
 		if (db && exec("BEGIN") && sqlite3_prepare_v2(db, insert_sql, -1, &link, NULL) == SQLITE_OK) {
 			for (int j = i; j < count && j < i + 50; j++) {
-				int n = split_names(values[j], separators, exceptions, exception_count, names, SPLIT_MAX);
+				int n = split_names(values[j], separators, exceptions, exception_count, names, primary_only ? 1 : SPLIT_MAX);
 				if (n == 0) {
 					run_lookup(*lookup, values[j]);
 					continue;
@@ -6973,10 +7015,10 @@ static bool reorganize_run(void) {
 	pthread_mutex_unlock(&db_lock);
 
 	if (ready) {
-		relink("artist", "ARTIST_LINK", &stmt_artist, rules.artist_separators, rules.exceptions, rules.exception_count);
+		relink("artist", "ARTIST_LINK", &stmt_artist, rules.artist_separators, rules.exceptions, rules.exception_count, rules.artist_primary_only);
 		relink("album_artist", "ALBUM_ARTIST_LINK", &stmt_album_artist, rules.album_artist_separators, rules.exceptions,
-			   rules.exception_count);
-		relink("genre", "GENRE_LINK", &stmt_genre, rules.genre_separators, NULL, 0);
+			   rules.exception_count, rules.artist_primary_only);
+		relink("genre", "GENRE_LINK", &stmt_genre, rules.genre_separators, NULL, 0, rules.genre_primary_only);
 
 		int count = 0;
 		char **albums = album_names("SELECT DISTINCT album FROM MEDIA_TABLE WHERE album <> ''", &count);

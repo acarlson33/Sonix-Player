@@ -18,10 +18,24 @@
 #include "src/system/decode/aacdec.h"
 #include "src/system/net/hls.h"
 #include "src/system/net/http.h"
+
+/* minimal stb_vorbis pushdata decls (ogg vorbis radio streaming) */
+typedef struct stb_vorbis stb_vorbis;
+typedef struct { char *alloc_buffer; int alloc_buffer_length_in_bytes; } stb_vorbis_alloc;
+typedef struct { unsigned int sample_rate; int channels; unsigned int setup_memory_required; unsigned int setup_temp_memory_required; unsigned int temp_memory_required; int max_frame_size; } stb_vorbis_info;
+extern stb_vorbis *stb_vorbis_open_pushdata(const unsigned char *datablock, int datablock_length_in_bytes, int *datablock_memory_consumed_in_bytes, int *error, const stb_vorbis_alloc *alloc_buffer);
+extern int stb_vorbis_decode_frame_pushdata(stb_vorbis *f, const unsigned char *datablock, int datablock_length_in_bytes, int *channels, float ***output, int *samples);
+extern stb_vorbis_info stb_vorbis_get_info(stb_vorbis *f);
+extern void stb_vorbis_close(stb_vorbis *f);
+
 #include "src/system/core/lang.h"
 #include "src/system/net/tls.h"
 #include "src/system/streaming/onair.h"
 #include "src/system/streaming/radioflac.h"
+
+#include <ogg/ogg.h>
+#include <opus/opus.h>
+#include <opus/opus_multistream.h>
 #include "src/system/playback/playhistory.h"
 #include "src/system/core/utils.h"
 
@@ -2235,6 +2249,8 @@ typedef enum {
 	RADIO_CODEC_AAC,
 	RADIO_CODEC_FLAC,
 	RADIO_CODEC_OGG_FLAC,
+	RADIO_CODEC_VORBIS,
+	RADIO_CODEC_OPUS,
 } radio_codec_t;
 
 static const char *codec_label(radio_codec_t codec) {
@@ -2247,6 +2263,10 @@ static const char *codec_label(radio_codec_t codec) {
 		return "FLAC";
 	case RADIO_CODEC_OGG_FLAC:
 		return "Ogg FLAC";
+	case RADIO_CODEC_VORBIS:
+		return "Vorbis";
+	case RADIO_CODEC_OPUS:
+		return "Opus";
 	default:
 		return "nothing";
 	}
@@ -2258,6 +2278,8 @@ static radio_codec_t codec_from_content_type(const char *ct) {
 	if (!ct || !ct[0]) {
 		return RADIO_CODEC_UNKNOWN;
 	}
+	if (strcasestr(ct, "opus")) return RADIO_CODEC_OPUS;
+	if (strcasestr(ct, "vorbis")) return RADIO_CODEC_VORBIS;
 	// audio/flac, audio/x-flac, and "audio/ogg; codecs=flac": which of the two
 	// containers it is, the bytes say.
 	if (strcasestr(ct, "flac")) {
@@ -2268,6 +2290,7 @@ static radio_codec_t codec_from_content_type(const char *ct) {
 	if (strcasestr(ct, "aac") || strcasestr(ct, "mp4a")) {
 		return RADIO_CODEC_AAC;
 	}
+	if (strcasestr(ct, "ogg")) return RADIO_CODEC_UNKNOWN; /* container; sniff for vorbis/opus/flac */
 	if (strcasestr(ct, "mpeg") || strcasestr(ct, "mp3")) {
 		return RADIO_CODEC_MP3;
 	}
@@ -2353,31 +2376,34 @@ static bool bytes_look_like_adts(const drmp3_uint8 *data, int len) {
 	return false;
 }
 
-// A FLAC header at the very front: "fLaC", behind an ID3 tag if there is one,
-// or an Ogg page whose first packet is FLAC's (0x7F "FLAC"). UNKNOWN otherwise.
+// Detects FLAC/Ogg FLAC/Ogg Vorbis/Ogg Opus by magic bytes.
 static radio_codec_t bytes_look_like_flac(const drmp3_uint8 *data, int len) {
 	int off = radio_skip_id3(data, len);
 	if (off + 4 <= len && memcmp(data + off, "fLaC", 4) == 0) {
 		return RADIO_CODEC_FLAC;
 	}
 	if (len >= 27 && memcmp(data, "OggS", 4) == 0) {
-		int packet = 27 + data[26];
-		if (packet + 5 <= len && data[packet] == 0x7F && memcmp(data + packet + 1, "FLAC", 4) == 0) {
+		int segs = data[26];
+		int packet = 27 + segs;
+		if (packet + 5 <= len && data[packet] == 0x7F && memcmp(data + packet + 1, "FLAC", 4) == 0)
 			return RADIO_CODEC_OGG_FLAC;
-		}
+		if (packet + 7 <= len && data[packet] == 0x01 && memcmp(data + packet + 1, "vorbis", 6) == 0)
+			return RADIO_CODEC_VORBIS;
+		if (packet + 8 <= len && memcmp(data + packet, "OpusHead", 8) == 0)
+			return RADIO_CODEC_OPUS;
 	}
 	return RADIO_CODEC_UNKNOWN;
 }
 
-// Whether a connection could turn out to be FLAC, before a byte has been read:
-// the Content-Type says FLAC or Ogg, the address says FLAC, or the directory
-// lists the station as FLAC. It decides only how large a buffer it gets.
+// Whether a connection could be a large Ogg/FLAC stream (needs bigger buffer).
 static bool stream_may_be_flac(const char *url, const char *content_type) {
-	if (strcasestr(url, "flac") || strcasestr(content_type, "flac") || strcasestr(content_type, "ogg")) {
+	if (strcasestr(url, "flac") || strcasestr(content_type, "flac") || strcasestr(content_type, "ogg") ||
+		strcasestr(content_type, "opus") || strcasestr(content_type, "vorbis")) {
 		return true;
 	}
 	pthread_mutex_lock(&now_lock);
-	bool listed = strcasestr(now_station.codec, "flac") != NULL;
+	bool listed = strcasestr(now_station.codec, "flac") || strcasestr(now_station.codec, "ogg") ||
+		strcasestr(now_station.codec, "opus") || strcasestr(now_station.codec, "vorbis");
 	pthread_mutex_unlock(&now_lock);
 	return listed;
 }
@@ -2594,6 +2620,239 @@ static int radio_flac_source_read(void *user, unsigned char *dst, int max) {
 // Plays a FLAC station until it ends or is stopped. `prefix` is what was read
 // for the sniff. *give_up is set when the stream holds no FLAC at all, which
 // another connection would only repeat.
+static void play_opus(const drmp3_uint8 *prefix, int prefix_len, unsigned mine, radio_out_t *out, bool *ever_decoded, bool *clean, bool *give_up) {
+	uint8_t inbuf[8192];
+	int have = 0;
+	if (prefix && prefix_len > 0) {
+		int n = prefix_len > (int)sizeof(inbuf) ? (int)sizeof(inbuf) : prefix_len;
+		memcpy(inbuf, prefix, (size_t)n);
+		have = n;
+	}
+
+	ogg_sync_state oy;
+	ogg_stream_state os;
+	ogg_page og;
+	ogg_packet op;
+	memset(&oy, 0, sizeof(oy));
+	memset(&os, 0, sizeof(os));
+	memset(&og, 0, sizeof(og));
+	memset(&op, 0, sizeof(op));
+	ogg_sync_init(&oy);
+
+	OpusMSDecoder *msdec = NULL;
+	int channels = 0;
+	int preskip = 0;
+	int packets_seen = 0;
+	opus_int16 *pcm = NULL;
+	short *stereo = NULL;
+	bool stream_inited = false;
+
+	while (still_mine(mine)) {
+		/* get a page */
+		int r = ogg_sync_pageout(&oy, &og);
+		if (r == 0) {
+			char *dst = ogg_sync_buffer(&oy, 4096);
+			if (!dst) { *clean = true; break; }
+			int n = 0;
+			if (have > 0) {
+				n = have > 4096 ? 4096 : have;
+				memcpy(dst, inbuf, (size_t)n);
+				/* shift remaining prefix bytes */
+				if (have > n) memmove(inbuf, inbuf + n, (size_t)(have - n));
+				have -= n;
+			} else {
+				n = radio_buffer_read(&radio_buffer, (unsigned char *)dst, 4096);
+				if (n <= 0) { *clean = true; break; }
+			}
+			ogg_sync_wrote(&oy, n);
+			continue;
+		}
+		if (r < 0) continue; /* sync lost */
+
+		if (!stream_inited) {
+			if (ogg_stream_init(&os, ogg_page_serialno(&og)) != 0) { *clean = true; break; }
+			stream_inited = true;
+		} else if (ogg_page_serialno(&og) != os.serialno) {
+			ogg_stream_reset_serialno(&os, ogg_page_serialno(&og));
+		}
+
+		if (ogg_stream_pagein(&os, &og) != 0) continue;
+
+		while (still_mine(mine)) {
+			int pr = ogg_stream_packetout(&os, &op);
+			if (pr == 0) break;
+			if (pr < 0) continue; /* gap */
+
+			if (packets_seen == 0) {
+				/* OpusHead */
+				if (op.bytes < 19 || memcmp(op.packet, "OpusHead", 8) != 0) { *give_up = true; *clean = true; goto done; }
+				unsigned char *p = op.packet;
+				int ver = p[8];
+				channels = p[9];
+				preskip = p[10] | (p[11] << 8);
+				int mapping_family = p[18];
+				unsigned char stream_count = 1;
+				unsigned char coupled_count = (channels > 1) ? 1 : 0;
+				unsigned char mapping[256];
+				memset(mapping, 0, sizeof(mapping));
+				if (ver != 0 || channels < 1 || channels > 8) { *give_up = true; *clean = true; goto done; }
+				if (mapping_family == 0) {
+					if (channels > 2) { *give_up = true; *clean = true; goto done; }
+					stream_count = 1;
+					coupled_count = (channels == 2) ? 1 : 0;
+					mapping[0] = 0; mapping[1] = 1;
+				} else if (mapping_family == 1) {
+					if (op.bytes < 21 + channels) { *give_up = true; *clean = true; goto done; }
+					stream_count = p[19];
+					coupled_count = p[20];
+					if (stream_count < 1 || stream_count + coupled_count > 255) { *give_up = true; *clean = true; goto done; }
+					memcpy(mapping, p + 21, (size_t)channels);
+				} else {
+					pthread_mutex_lock(&now_lock);
+					snprintf(now_state.error, sizeof(now_state.error), "%s", "Opus stream unsupported (mapping family)");
+					now_state.playing = false; now_state.connecting = false; now_touch();
+					pthread_mutex_unlock(&now_lock);
+					*give_up = true; *clean = true; goto done;
+				}
+				int err = 0;
+				msdec = opus_multistream_decoder_create(48000, channels, stream_count, coupled_count, mapping, &err);
+				if (!msdec || err != OPUS_OK) { *clean = true; *give_up = true; goto done; }
+				pcm = (opus_int16 *)malloc(sizeof(opus_int16) * 5760 * channels);
+				stereo = (short *)malloc(sizeof(short) * 5760 * 2);
+				if (!pcm || !stereo) { *clean = true; *give_up = true; goto done; }
+				packets_seen++;
+				continue;
+			}
+			if (packets_seen == 1) {
+				/* OpusTags - skip (metadata handled elsewhere) */
+				packets_seen++;
+				continue;
+			}
+
+			if (!msdec) { *clean = true; goto done; }
+			int frames = opus_multistream_decode(msdec, op.packet, (opus_int32)op.bytes, pcm, 5760, 0);
+			if (frames < 0) continue; /* corrupt packet */
+			if (frames == 0) continue;
+
+			opus_int16 *src = pcm;
+			int nframes = frames;
+			if (preskip > 0) {
+				int skip = preskip < nframes ? preskip : nframes;
+				src += skip * channels;
+				nframes -= skip;
+				preskip -= skip;
+				if (nframes <= 0) continue;
+			}
+			*ever_decoded = true;
+			/* output stereo pair to device; radio_push_pcm widens mono. for >2ch downmix to stereo */
+			if (channels <= 2) {
+				if (!radio_push_pcm(out, (short *)src, stereo, nframes, 48000, channels, 0, "Opus")) { *clean = true; goto done; }
+			} else {
+				for (int i = 0; i < nframes; i++) {
+					/* simple downmix: L/R if present, else first channels */
+					int l = 0, r = 1 < channels ? 1 : 0;
+					stereo[i * 2] = src[i * channels + l];
+					stereo[i * 2 + 1] = src[i * channels + r];
+				}
+				if (!radio_push_pcm(out, stereo, stereo, nframes, 48000, 2, 0, "Opus")) { *clean = true; goto done; }
+			}
+		}
+	}
+
+done:
+	if (msdec) opus_multistream_decoder_destroy(msdec);
+	if (stream_inited) ogg_stream_clear(&os);
+	ogg_sync_clear(&oy);
+	free(pcm);
+	free(stereo);
+}
+
+static void play_vorbis(const drmp3_uint8 *prefix, int prefix_len, unsigned mine, radio_out_t *out, bool *ever_decoded, bool *clean, bool *give_up) {
+	uint8_t buf[8192];
+	int have = 0, consumed = 0;
+	if (prefix && prefix_len > 0) {
+		int n = prefix_len > (int)sizeof(buf) ? (int)sizeof(buf) : prefix_len;
+		memcpy(buf, prefix, (size_t)n);
+		have = n;
+	}
+	stb_vorbis *vb = NULL;
+	while (!vb && still_mine(mine)) {
+		if (consumed >= have) {
+			have = radio_buffer_read(&radio_buffer, buf, (int)sizeof(buf));
+			consumed = 0;
+			if (have <= 0) { *clean = true; return; }
+		}
+		int used = 0, error = 0;
+		vb = stb_vorbis_open_pushdata(buf + consumed, have - consumed, &used, &error, NULL);
+		consumed += used;
+		if (!vb) {
+			if (error == 1 /* VORBIS_need_more_data */) {
+				if (consumed > 0 && consumed < have) {
+					memmove(buf, buf + consumed, (size_t)(have - consumed));
+					have -= consumed; consumed = 0;
+				} else if (consumed >= have) {
+					have = 0; consumed = 0;
+				}
+				if (have < (int)sizeof(buf)) {
+					int more = radio_buffer_read(&radio_buffer, buf + have, (int)sizeof(buf) - have);
+					if (more > 0) have += more;
+					else { *clean = true; return; }
+				}
+			} else {
+				/* bad header/data; give up so reconnect doesn't loop forever */
+				*clean = true; *give_up = true; return;
+			}
+		}
+	}
+	if (!vb) { *clean = true; return; }
+	stb_vorbis_info info = stb_vorbis_get_info(vb);
+	int outch = info.channels > 2 ? 2 : info.channels;
+	if (outch < 1) outch = 2;
+	short pcm[4096 * 2];
+	short stereo[4096 * 2];
+	while (still_mine(mine)) {
+		if (consumed >= have) {
+			have = radio_buffer_read(&radio_buffer, buf, (int)sizeof(buf));
+			consumed = 0;
+			if (have <= 0) break;
+		}
+		int channels = 0, samples = 0;
+		float **output = NULL;
+		int used = stb_vorbis_decode_frame_pushdata(vb, buf + consumed, have - consumed, &channels, &output, &samples);
+		consumed += used;
+		if (used == 0) {
+			/* need more data */
+			if (consumed > 0 && consumed < have) {
+				memmove(buf, buf + consumed, (size_t)(have - consumed));
+				have -= consumed; consumed = 0;
+			} else if (consumed >= have) {
+				have = 0; consumed = 0;
+			}
+			if (have >= (int)sizeof(buf)) { /* absurdly large frame; drop a byte */
+				memmove(buf, buf + 1, (size_t)have - 1); have--; consumed = 0; continue;
+			}
+			int more = radio_buffer_read(&radio_buffer, buf + have, (int)sizeof(buf) - have);
+			if (more > 0) have += more;
+			else break;
+			continue;
+		}
+		if (samples <= 0 || !output) continue;
+		int n = samples > 4096 ? 4096 : samples;
+		int ch = channels > 2 ? 2 : (channels < 1 ? outch : channels);
+		for (int i = 0; i < n; i++) {
+			for (int c = 0; c < ch; c++) {
+				float v = output[c][i];
+				if (v > 1.0f) v = 1.0f;
+				if (v < -1.0f) v = -1.0f;
+				pcm[i * ch + c] = (short)(v * 32767.0f);
+			}
+		}
+		*ever_decoded = true;
+		if (!radio_push_pcm(out, pcm, stereo, n, (int)info.sample_rate, ch, 0, "Vorbis")) { *clean = true; break; }
+	}
+	stb_vorbis_close(vb);
+}
+
 static void play_flac(bool ogg, const drmp3_uint8 *prefix, int prefix_len, unsigned mine, radio_out_t *out, bool *ever_decoded, bool *clean, bool *give_up) {
 	radio_flac_source_t src = {prefix, prefix_len, 0, mine};
 	radioflac_t *f = radioflac_open(ogg, radio_flac_source_read, &src);
@@ -2847,7 +3106,9 @@ static bool play_one_connection(const char *url, unsigned mine, char *redirect, 
 		if (!codec_settled && have >= RADIO_DECODE_SLACK) {
 			radio_codec_t sniffed = bytes_look_like_flac(input, have);
 			if (sniffed == RADIO_CODEC_UNKNOWN) {
-				sniffed = bytes_look_like_adts(input, have) ? RADIO_CODEC_AAC : codec == RADIO_CODEC_FLAC ? RADIO_CODEC_FLAC : RADIO_CODEC_MP3;
+				if (bytes_look_like_adts(input, have)) sniffed = RADIO_CODEC_AAC;
+				else if (codec != RADIO_CODEC_UNKNOWN) sniffed = codec; /* keep content-type hint */
+				else sniffed = RADIO_CODEC_MP3;
 			}
 			if (sniffed != codec) {
 				fprintf(stderr, "radio: header said %s, the stream is %s\n", codec_label(codec), codec_label(sniffed));
@@ -2858,6 +3119,14 @@ static bool play_one_connection(const char *url, unsigned mine, char *redirect, 
 
 		if (codec_settled && codec_is_flac(codec)) {
 			play_flac(codec == RADIO_CODEC_OGG_FLAC, input, have, mine, &out, &ever_decoded, &clean, &give_up);
+			goto done;
+		}
+		if (codec_settled && codec == RADIO_CODEC_VORBIS) {
+			play_vorbis(input, have, mine, &out, &ever_decoded, &clean, &give_up);
+			goto done;
+		}
+		if (codec_settled && codec == RADIO_CODEC_OPUS) {
+			play_opus(input, have, mine, &out, &ever_decoded, &clean, &give_up);
 			goto done;
 		}
 

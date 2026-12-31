@@ -314,6 +314,48 @@ ICONS = [
     # middle of the screen it is the only thing being looked at.
     ("loader-circle.svg", "loader_small", 26),
     ("loader-circle.svg", "loader_big", 56),
+    # --- Page/menu icons (simpledark/home) ------------------------------
+    ("home-music.svg", "menu_music", 128),
+    # The Musica section's own grid.
+    ("simpledark-all-tracks.svg", "menu_all", 112),
+    ("simpledark-albums.svg", "menu_album", 112),
+    ("simpledark-artists.svg", "menu_artist", 112),
+    ("simpledark-album-artists.svg", "menu_album_artist", 112),
+    ("simpledark-genres.svg", "menu_genre", 112),
+    ("simpledark-years.svg", "menu_year", 112),
+    ("simpledark-favourites.svg", "menu_favourites", 112),
+    ("simpledark-most-played.svg", "menu_most_played", 112),
+    ("simpledark-browse.svg", "menu_explorer", 112),
+    ("simpledark-playlists.svg", "menu_playlist", 112),
+    ("simpledark-streaming.svg", "menu_streaming", 128),
+    ("home-wireless.svg", "menu_wireless", 128),
+    # The Wireless section's own grid.
+    ("simpledark-wi-fi.svg", "menu_wifi_settings", 112),
+    ("simpledark-bluetooth.svg", "menu_bluetooth", 112),
+    ("simpledark-airplay.svg", "menu_airplay", 112),
+    ("simpledark-transfer.svg", "menu_wifi_transfer", 112),
+    ("simpledark-sonixlink.svg", "menu_sonixlink", 112),
+    ("simpledark-dlna.svg", "menu_dlna", 112),
+    # The Streaming section's own grid.
+    ("simpledark-tidal.svg", "menu_tidal", 112),
+    ("simpledark-qobuz.svg", "menu_qobuz", 112),
+    ("simpledark-radio.svg", "menu_radio", 112),
+    ("simpledark-podcasts.svg", "menu_podcast", 112),
+    ("home-audiobooks.svg", "menu_audiobooks", 128),
+    ("simpledark-library.svg", "menu_audiobook_library", 112),
+    ("simpledark-series.svg", "menu_audiobook_series", 112),
+    ("simpledark-authors.svg", "menu_audiobook_author", 112),
+    ("simpledark-continue.svg", "menu_audiobook_continue", 112),
+    ("home-settings.svg", "menu_settings", 128),
+    ("home-more.svg", "menu_more", 128),
+    # What lives inside "More", at section size.
+    ("simpledark-dac.svg", "menu_dac", 112),
+    ("simpledark-gearboy.svg", "menu_gearboy", 112),
+    ("simpledark-flappy-bird.svg", "menu_flappy_bird", 112),
+    ("simpledark-books.svg", "menu_books", 112),
+    ("simpledark-file-manager.svg", "menu_file_explorer", 112),
+    ("simpledark-metronome.svg", "menu_metronome", 112),
+
     # --- AirPods ---------------------------------------------------------
     #
     # Apple's own artwork, and the only icons here that are not square: an
@@ -406,46 +448,6 @@ COLOR_ICONS = [
     ("sonixlink-icon-page.png", "sonixlink_page", 200),
     ("bluetooth-receiver-icon-page.png", "bluetooth_receiver_page", 200),
 
-    ("music.png", "menu_music", MAIN_MENU_ICON_SIZE),
-    # The Musica section's own grid.
-    ("all.png", "menu_all", SECTION_ICON_SIZE),
-    ("album.png", "menu_album", SECTION_ICON_SIZE),
-    ("artist.png", "menu_artist", SECTION_ICON_SIZE),
-    ("album_artist.png", "menu_album_artist", SECTION_ICON_SIZE),
-    ("genre.png", "menu_genre", SECTION_ICON_SIZE),
-    ("year.png", "menu_year", SECTION_ICON_SIZE),
-    ("favourites.png", "menu_favourites", SECTION_ICON_SIZE),
-    ("most-played.png", "menu_most_played", SECTION_ICON_SIZE),
-    ("explorer.png", "menu_explorer", SECTION_ICON_SIZE),
-    ("playlist.png", "menu_playlist", SECTION_ICON_SIZE),
-    ("streaming.png", "menu_streaming", MAIN_MENU_ICON_SIZE),
-    ("wireless.png", "menu_wireless", MAIN_MENU_ICON_SIZE),
-    # The Wireless section's own grid.
-    ("wifi-settings.png", "menu_wifi_settings", SECTION_ICON_SIZE),
-    ("bluetooth.png", "menu_bluetooth", SECTION_ICON_SIZE),
-    ("airplay.png", "menu_airplay", SECTION_ICON_SIZE),
-    ("wifi-transfer.png", "menu_wifi_transfer", SECTION_ICON_SIZE),
-    ("sonixlink.png", "menu_sonixlink", SECTION_ICON_SIZE),
-    ("dlna.png", "menu_dlna", SECTION_ICON_SIZE),
-    # The Streaming section's own grid.
-    ("tidal.png", "menu_tidal", SECTION_ICON_SIZE),
-    ("qobuz.png", "menu_qobuz", SECTION_ICON_SIZE),
-    ("radio.png", "menu_radio", SECTION_ICON_SIZE),
-    ("podcast.png", "menu_podcast", SECTION_ICON_SIZE),
-    ("audiobooks.png", "menu_audiobooks", MAIN_MENU_ICON_SIZE),
-    ("audiobook-library.png", "menu_audiobook_library", SECTION_ICON_SIZE),
-    ("audiobook-series.png", "menu_audiobook_series", SECTION_ICON_SIZE),
-    ("audiobook-author.png", "menu_audiobook_author", SECTION_ICON_SIZE),
-    ("audiobook-continue.png", "menu_audiobook_continue", SECTION_ICON_SIZE),
-    ("settings.png", "menu_settings", MAIN_MENU_ICON_SIZE),
-    ("more.png", "menu_more", MAIN_MENU_ICON_SIZE),
-    # What lives inside "More", at section size.
-    ("dac.png", "menu_dac", SECTION_ICON_SIZE),
-    ("gearboy.png", "menu_gearboy", SECTION_ICON_SIZE),
-    ("flappy-bird.png", "menu_flappy_bird", SECTION_ICON_SIZE),
-    ("ebook.png", "menu_books", SECTION_ICON_SIZE),
-    ("file-explorer.png", "menu_file_explorer", SECTION_ICON_SIZE),
-    ("metronome.png", "menu_metronome", SECTION_ICON_SIZE),
 
     # The service badges in the player's top right corner, where the radio puts
     # its LIVE mark. They sit over the cover art, so these are the outlined

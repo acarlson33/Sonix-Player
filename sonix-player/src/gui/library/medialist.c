@@ -10,6 +10,7 @@
 #include <strings.h>
 #include <errno.h>
 #include <unistd.h>
+#include <pthread.h>
 
 #include "src/gui/nowplaying/coverloader.h"
 #include "src/gui/fonts/fonts.h"
@@ -134,11 +135,7 @@ lv_obj_t *medialist_albums_screen;
 // sleeve makes a light page written in near-black, anything else a dark one
 // written in white.
 #define TINT_LIGHT_FROM COVER_PAGE_LIGHT_FROM // a sleeve this bright or brighter makes a light page
-#define TINT_LIGHT_MIN 180
-#define TINT_LIGHT_MAX 225
-#define TINT_DARK_MIN 28
-#define TINT_DARK_MAX 90
-#define TINT_SAT_MAX 176 // the most saturation a page keeps, out of 256
+#define TINT_SAT_MAX 168 // the most saturation a page keeps, out of 256
 // The track number that takes the place of the cover on each row of that
 // layout: one picture at the top says whose record it is, and the twelve
 // beneath it would only say it again.
@@ -186,6 +183,9 @@ typedef struct {
 	char path[512];
 	char artist[128]; // a track's artist, an album's; empty on the other lists
 	bool has_path;
+	long duration_sec;
+	bool has_audio;
+	library_track_audio_t audio;
 } winrow_t;
 
 typedef struct {
@@ -263,6 +263,14 @@ typedef struct {
 	winrow_t *window; // WINDOW_ROWS of them, allocated once with the panel
 	int window_first; // index of window[0]; -1 when nothing is cached
 	int window_count;
+	unsigned win_req_serial;
+	int win_req_first;
+	bool win_req_pending;
+	library_index_t *win_req_ix;
+	unsigned open_req_serial;
+	bool open_req_pending;
+	unsigned stale_req_serial;
+	bool stale_req_pending;
 
 	// Path-backed lists only, with a count of its own: p->count below is the
 	// length of the LIST, which for a query-backed one comes from the handle
@@ -283,6 +291,8 @@ typedef struct {
 	// Inside one album: the artist it is credited to, so a track is only
 	// credited when its own artist is someone else.
 	char album_artist[128];
+	library_album_info_t album_info;
+	bool album_info_valid;
 	char title[160];
 	bool from_paths; // filled by medialist_open_paths: not a query, cannot reorder
 	// The playlist this list came from, empty when it came from anywhere else.
@@ -328,7 +338,9 @@ typedef struct {
 	int head_title_top;	  // where the head's title starts, from the top of the list
 	bool head_titled;	  // the page heading shows the album's name: its title has scrolled away
 	bool head_cover_requested;
+	bool head_cover_fetching; /* async DB path lookup in flight */
 	bool head_cover_settled;
+	uint8_t head_cover_try;
 	bool head_has_cover;
 	cover_image_t head_image;
 	int *disc_first;	  // the first row of each disc, on a record of more than one
@@ -570,7 +582,19 @@ static bool sort_can_year(library_list_t kind, library_filter_t filter) {
 // Z-A and newest first are the ascending list read backwards; by year the
 // database runs it either way itself, so the rows without a year stay at the
 // end in both.
+static bool open_force_recently_added;
+
+void medialist_open_recently_added(void) {
+	open_force_recently_added = true;
+	medialist_open(tr("music_recently_added"), LIBRARY_LIST_TRACKS, LIBRARY_FILTER_NONE, NULL);
+}
+
 static void sort_order_for(library_list_t kind, library_filter_t filter, library_order_t *order, bool *desc) {
+	if (open_force_recently_added && kind == LIBRARY_LIST_TRACKS && filter == LIBRARY_FILTER_NONE) {
+		*order = LIBRARY_ORDER_ADDED;
+		*desc = true; /* newest first */
+		return;
+	}
 	bool reversed = sort_is_desc(kind);
 	if (sort_can_year(kind, filter) && sort_is_year(kind)) {
 		*order = reversed ? LIBRARY_ORDER_YEAR_DESC : LIBRARY_ORDER_YEAR;
@@ -588,11 +612,29 @@ static void sort_order_for(library_list_t kind, library_filter_t filter, library
 // model
 // ---------------------------------------------------------------------------
 
+static void window_update(panel_t *p);
+static void window_req_cancel(panel_t *p);
+
+static void window_req_cancel(panel_t *p) {
+	p->win_req_pending = false;
+	p->win_req_serial++;
+	p->win_req_first = -1;
+	if (p->win_req_ix) {
+		library_index_close(p->win_req_ix);
+		p->win_req_ix = NULL;
+	}
+}
+
 static void model_clear(panel_t *p) {
 	// Its own count, not p->count. They agree on a path-backed list and have
 	// nothing to do with each other on a query-backed one, where entries is
 	// NULL while p->count is a whole library -- which is a walk off the front
 	// of a null pointer on the second list opened in the same panel.
+	window_req_cancel(p);
+	p->open_req_pending = false;
+	p->open_req_serial++;
+	p->stale_req_pending = false;
+	p->stale_req_serial++;
 	for (int i = 0; i < p->entries_count; i++) {
 		free(p->entries[i].name);
 		free(p->entries[i].path);
@@ -632,12 +674,133 @@ typedef struct {
 	int filled;
 } window_fill_t;
 
-static bool window_fill_cb(const char *name, const char *path, const char *artist, void *user) {
-	window_fill_t *fill = user;
+
+// Row ids are only a promise until something rewrites the table, and a rescan
+// or a card coming back rewrites all of them. The handle notices; this is what
+// acts on it -- the same list, asked for again. Without it the page keeps a
+// handle that hands out nothing and never recovers.
+typedef struct {
+	panel_t *panel;
+	unsigned serial;
+	char signature[600];
+	library_index_t *old_ix;
+	library_list_t kind;
+	library_filter_t filter;
+	char filter_value[256];
+	library_order_t order;
+	bool desc;
+	library_index_t *ix;
+	int count;
+} stale_req_t;
+
+static void stale_req_apply(void *user) {
+	stale_req_t *req = (stale_req_t *)user;
+	panel_t *p = req->panel;
+	bool apply = p->stale_req_pending && p->stale_req_serial == req->serial && p->ix == req->old_ix &&
+				 !p->open_req_pending && strcmp(p->signature, req->signature) == 0;
+	if (apply) {
+		p->stale_req_pending = false;
+		library_index_close(p->ix);
+		p->ix = req->ix;
+		p->count = req->count;
+		p->window_first = -1;
+		p->window_count = 0;
+		for (int i = 0; i < ROW_POOL; i++) p->rows[i].index = -2;
+		if (panel_is_album(p)) album_places_load(p);
+		lv_obj_set_height(p->body, body_height(p));
+		lv_obj_set_hidden(p->empty, p->count != 0);
+		index_rebuild(p, p->index_wanted, p->index_desc);
+		window_update(p);
+	} else {
+		library_index_close(req->ix);
+	}
+	library_index_close(req->old_ix);
+	free(req);
+}
+
+static void *stale_req_main(void *arg) {
+	stale_req_t *req = (stale_req_t *)arg;
+	req->ix = library_index_open(req->kind, req->filter, req->filter_value[0] ? req->filter_value : NULL, req->order, req->desc);
+	req->count = library_index_count(req->ix);
+	lv_async_call(stale_req_apply, req);
+	return NULL;
+}
+
+static void panel_refresh_stale(panel_t *p) {
+	if (p->from_paths || !p->ix || p->open_req_pending || p->stale_req_pending || !library_index_stale(p->ix)) {
+		return;
+	}
+	stale_req_t *req = calloc(1, sizeof(*req));
+	if (!req) {
+		return;
+	}
+	req->panel = p;
+	req->serial = ++p->stale_req_serial;
+	snprintf(req->signature, sizeof(req->signature), "%s", p->signature);
+	req->old_ix = library_index_retain(p->ix);
+	req->kind = p->kind;
+	req->filter = p->filter;
+	snprintf(req->filter_value, sizeof(req->filter_value), "%s", p->filter_value);
+	req->order = p->list_order;
+	req->desc = p->list_desc;
+	p->stale_req_pending = true;
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, stale_req_main, req) != 0) {
+		library_index_close(req->old_ix);
+		p->stale_req_pending = false;
+		free(req);
+		return;
+	}
+	pthread_detach(thread);
+}
+
+typedef struct {
+	panel_t *panel;
+	library_index_t *ix;
+	unsigned serial;
+	int first;
+	int filled;
+	bool want_meta;
+	winrow_t rows[WINDOW_ROWS];
+} window_req_t;
+
+static void window_update(panel_t *p);
+
+static void window_req_apply(void *user) {
+	window_req_t *req = (window_req_t *)user;
+	panel_t *p = req->panel;
+	bool apply = p->win_req_pending && p->win_req_serial == req->serial && p->win_req_ix == req->ix &&
+				 p->win_req_first == req->first;
+	if (apply) {
+		if (!p->window) {
+			p->window = calloc(WINDOW_ROWS, sizeof(*p->window));
+		}
+		if (p->window) {
+			memcpy(p->window, req->rows, (size_t)req->filled * sizeof(*p->window));
+			p->window_first = req->first;
+			p->window_count = req->filled;
+		}
+		p->win_req_pending = false;
+		library_index_close(p->win_req_ix);
+		p->win_req_ix = NULL;
+		for (int i = 0; i < ROW_POOL; i++) p->rows[i].index = -2; /* force rebind with loaded data */
+		window_update(p);
+	}
+	library_index_close(req->ix);
+	free(req);
+}
+
+typedef struct {
+	winrow_t *rows;
+	int filled;
+} window_req_fill_t;
+
+static bool window_req_fill_cb(const char *name, const char *path, const char *artist, void *user) {
+	window_req_fill_t *fill = (window_req_fill_t *)user;
 	if (fill->filled >= WINDOW_ROWS) {
 		return false;
 	}
-	winrow_t *row = &fill->panel->window[fill->filled++];
+	winrow_t *row = &fill->rows[fill->filled++];
 	snprintf(row->name, sizeof(row->name), "%s", name && name[0] ? name : tr("medialist_no_name"));
 	row->has_path = path != NULL;
 	snprintf(row->path, sizeof(row->path), "%s", path ? path : "");
@@ -645,42 +808,25 @@ static bool window_fill_cb(const char *name, const char *path, const char *artis
 	return true;
 }
 
-// Row ids are only a promise until something rewrites the table, and a rescan
-// or a card coming back rewrites all of them. The handle notices; this is what
-// acts on it -- the same list, asked for again. Without it the page keeps a
-// handle that hands out nothing and never recovers.
-static void panel_refresh_stale(panel_t *p) {
-	if (p->from_paths || !p->ix || !library_index_stale(p->ix)) {
-		return;
+static void *window_req_main(void *arg) {
+	window_req_t *req = (window_req_t *)arg;
+	window_req_fill_t fill = {.rows = req->rows, .filled = 0};
+	library_index_window(req->ix, req->first, WINDOW_ROWS, window_req_fill_cb, &fill);
+	req->filled = fill.filled;
+	for (int i = 0; i < req->filled; i++) {
+		req->rows[i].duration_sec = 0;
+		req->rows[i].has_audio = false;
+		memset(&req->rows[i].audio, 0, sizeof(req->rows[i].audio));
+		if (req->want_meta && req->rows[i].has_path && req->rows[i].path[0]) {
+			req->rows[i].has_audio = library_track_audio(req->rows[i].path, &req->rows[i].audio);
+			req->rows[i].duration_sec = req->rows[i].audio.duration_sec;
+		}
 	}
-
-	library_index_t *fresh =
-		library_index_open(p->kind, p->filter, p->filter_value, p->list_order, p->list_desc);
-	library_index_close(p->ix);
-	p->ix = fresh;
-	p->count = library_index_count(fresh);
-	p->window_first = -1;
-	p->window_count = 0;
-
-	// The rows underneath may have moved, so every pooled row has to be bound
-	// again, and the letters have to be counted again. A row that comes back
-	// with the same file keeps its picture (row_bind).
-	for (int i = 0; i < ROW_POOL; i++) {
-		p->rows[i].index = -2;
-	}
-	// The album may have gained or lost a disc, and its numbers came from the
-	// rows that were there before.
-	if (panel_is_album(p)) {
-		album_places_load(p);
-	}
-	lv_obj_set_height(p->body, body_height(p));
-	if (p->count == 0) {
-		lv_obj_set_hidden(p->empty, false);
-	} else {
-		lv_obj_set_hidden(p->empty, true);
-	}
-	index_rebuild(p, p->index_wanted, p->index_desc);
+	lv_async_call(window_req_apply, req);
+	return NULL;
 }
+
+
 
 // Brings `index` into the cached band, reading a windowful around it. The band
 // is placed a few rows before the wanted one so that scrolling back up does not
@@ -712,11 +858,37 @@ static bool window_cover(panel_t *p, int index) {
 		first = 0;
 	}
 
-	window_fill_t fill = {.panel = p, .filled = 0};
-	library_index_window(p->ix, first, WINDOW_ROWS, window_fill_cb, &fill);
-	p->window_first = first;
-	p->window_count = fill.filled;
-	return index >= first && index < first + fill.filled;
+	if (p->win_req_pending && p->win_req_first == first && p->win_req_ix == p->ix) {
+		return false;
+	}
+
+	window_req_t *req = calloc(1, sizeof(*req));
+	if (!req) {
+		return false;
+	}
+	req->panel = p;
+	req->ix = library_index_retain(p->ix);
+	req->first = first;
+	req->serial = ++p->win_req_serial;
+	req->want_meta = p->is_tracks;
+	p->win_req_first = first;
+	p->win_req_pending = true;
+	if (p->win_req_ix) {
+		library_index_close(p->win_req_ix);
+	}
+	p->win_req_ix = library_index_retain(p->ix);
+
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, window_req_main, req) != 0) {
+		library_index_close(req->ix);
+		library_index_close(p->win_req_ix);
+		p->win_req_ix = NULL;
+		p->win_req_pending = false;
+		free(req);
+		return false;
+	}
+	pthread_detach(thread);
+	return false;
 }
 
 // The name of a row, and its path when it has one. False when the row is not
@@ -1166,7 +1338,7 @@ static void details_text(const library_track_audio_t *a, char *out, size_t size)
 // What a track's file is, under its title: the badge, the format and the
 // numbers, each as the setting asks. Nothing at all when the setting is off,
 // the row is not a track, or the index never learned what the file holds.
-static void row_update_quality(panel_t *p, row_t *row, const char *path) {
+static void row_update_quality(panel_t *p, row_t *row, const char *path, const winrow_t *meta) {
 	(void)p;
 	if (!row->quality && !row->format && !row->spec) {
 		return;
@@ -1182,8 +1354,8 @@ static void row_update_quality(panel_t *p, row_t *row, const char *path) {
 		}
 		return;
 	}
-	library_track_audio_t a;
-	bool known = library_track_audio(path, &a);
+	library_track_audio_t a = {0};
+	bool known = (meta && meta->has_path) ? (a = meta->audio, meta->has_audio) : library_track_audio(path, &a);
 
 	const lv_image_dsc_t *icon = NULL;
 	if (known && (quality_parts & MEDIALIST_QUALITY_ICON)) {
@@ -1232,7 +1404,7 @@ static void row_update_quality(panel_t *p, row_t *row, const char *path) {
 
 // The track's length beside the menu, as the scan stored it. Hidden when the
 // scan could not read it: no length is better than a wrong "0:00".
-static void row_update_duration(row_t *row, const char *path) {
+static void row_update_duration(row_t *row, const char *path, const winrow_t *meta) {
 	if (!row->duration) {
 		return;
 	}
@@ -1240,7 +1412,7 @@ static void row_update_duration(row_t *row, const char *path) {
 		lv_obj_set_hidden(row->duration, true);
 		return;
 	}
-	long seconds = library_track_duration(path);
+	long seconds = (meta && meta->has_path) ? meta->duration_sec : library_track_duration(path);
 	if (seconds <= 0) {
 		lv_obj_set_hidden(row->duration, true);
 		return;
@@ -1281,9 +1453,13 @@ static bool panel_shows_artist(const panel_t *p) {
 // The line under the title: the badge, the artist, both or neither -- and when
 // neither, the line itself goes, so the title sits in the middle of the row.
 static void row_update_detail(panel_t *p, row_t *row, int index, const char *path) {
+	const winrow_t *meta = NULL;
+	if (!p->from_paths && p->window && p->window_first >= 0 && index >= p->window_first && index < p->window_first + p->window_count) {
+		meta = &p->window[index - p->window_first];
+	}
 	if (p->is_tracks) {
-		row_update_quality(p, row, path);
-		row_update_duration(row, path);
+		row_update_quality(p, row, path, meta);
+		row_update_duration(row, path, meta);
 	} else {
 		if (row->quality) {
 			lv_obj_set_hidden(row->quality, true);
@@ -1689,51 +1865,137 @@ static void path_list_dedupe(path_list_t *l) {
 // The tracks behind the chosen rows, in list order, without repeats: the rows
 // themselves on a track list; on the others, each album's tracks in its running
 // order, each artist's gathered by record. Leaves the mode.
-static void sel_gather(panel_t *p, path_list_t *list) {
-	qsort(p->sel, (size_t)p->sel_count, sizeof(*p->sel), sel_by_index);
 
-	for (int i = 0; i < p->sel_count; i++) {
-		if (p->kind == LIBRARY_LIST_PLAYLIST) {
-			char path[512];
-			if (row_path_copy(p, p->sel[i].index, path, sizeof(path)) && !path_list_add(list, path)) {
-				break;
-			}
-			continue;
+typedef struct {
+	char **keys;
+	int count;
+	library_list_t kind;
+} sel_group_job_t;
+
+enum { SEL_ACT_QUEUE = 0, SEL_ACT_ADD = 1, SEL_ACT_FAV = 2, SEL_ACT_DELETE = 3 };
+
+typedef struct {
+	int action;
+	panel_t *panel;
+	path_list_t list;
+	sel_group_job_t groups;
+	library_index_t *ix;
+	int *indices;
+	int index_count;
+} sel_job_t;
+
+static void sel_delete_apply(path_list_t *list, panel_t *panel);
+
+static void sel_job_apply(void *user) {
+	sel_job_t *job = (sel_job_t *)user;
+	path_list_dedupe(&job->list);
+	if (job->action == SEL_ACT_ADD) {
+		if (job->list.count == 0) gui_notify_popup("playlist_cannot_add_the_tracks");
+		else playlistpage_add_tracks((const char *const *)job->list.paths, job->list.count);
+		path_list_free(&job->list);
+	} else if (job->action == SEL_ACT_QUEUE) {
+		int queued = 0;
+		for (int i = 0; i < job->list.count; i++) queued += playlist_enqueue(job->list.paths[i]) ? 1 : 0;
+		if (queued > 0) {
+			device_state_queue_changed();
+			toast_success(queued == 1 ? "added_to_the_queue" : "queue_tracks_added");
+		} else {
+			gui_notify_popup("playlist_cannot_add_the_tracks");
 		}
-		if (p->is_tracks) {
-			if (!path_list_add(list, p->sel[i].key)) {
-				break;
-			}
-			continue;
+		path_list_free(&job->list);
+	} else if (job->action == SEL_ACT_DELETE) {
+		sel_delete_apply(&job->list, job->panel);
+	} else {
+		if (job->list.count == 0) gui_notify_popup("favourites_cannot_add_the_tracks");
+		else playlistpage_add_favourites((const char *const *)job->list.paths, job->list.count);
+		path_list_free(&job->list);
+	}
+	free(job->indices);
+	free(job);
+}
+
+static void *sel_job_main(void *arg) {
+	sel_job_t *job = (sel_job_t *)arg;
+	if (job->ix && job->indices) {
+		for (int i = 0; i < job->index_count; i++) {
+			library_index_window(job->ix, job->indices[i], 1, collect_path_cb, &job->list);
 		}
-		library_order_t order = p->kind == LIBRARY_LIST_ALBUMS ? LIBRARY_ORDER_DEFAULT : LIBRARY_ORDER_ALBUM;
-		library_index_t *ix = library_index_open(LIBRARY_LIST_TRACKS, filter_for(p->kind), p->sel[i].key, order, false);
+		library_index_close(job->ix);
+		job->ix = NULL;
+	}
+	for (int i = 0; i < job->groups.count; i++) {
+		library_order_t order = job->groups.kind == LIBRARY_LIST_ALBUMS ? LIBRARY_ORDER_DEFAULT : LIBRARY_ORDER_ALBUM;
+		library_index_t *ix = library_index_open(LIBRARY_LIST_TRACKS, filter_for(job->groups.kind), job->groups.keys[i], order, false);
 		int total = library_index_count(ix);
 		bool more = true;
 		for (int first = 0; first < total && more; first += 256) {
 			int want = total - first < 256 ? total - first : 256;
-			int got = library_index_window(ix, first, want, collect_path_cb, list);
-			more = got == want && list->count < SELECTION_MAX_TRACKS;
+			int got = library_index_window(ix, first, want, collect_path_cb, &job->list);
+			more = got == want && job->list.count < SELECTION_MAX_TRACKS;
 		}
 		library_index_close(ix);
+		free(job->groups.keys[i]);
 	}
-	path_list_dedupe(list);
+	free(job->groups.keys);
+	job->groups.keys = NULL;
+	job->groups.count = 0;
+	lv_async_call(sel_job_apply, job);
+	return NULL;
+}
+
+static bool sel_start_job(panel_t *p, int action) {
+	sel_job_t *job = calloc(1, sizeof(*job));
+	if (!job) return false;
+	job->action = action;
+	job->panel = p;
+	qsort(p->sel, (size_t)p->sel_count, sizeof(*p->sel), sel_by_index);
+
+	if (p->is_tracks && p->kind != LIBRARY_LIST_PLAYLIST) {
+		for (int i = 0; i < p->sel_count; i++) path_list_add(&job->list, p->sel[i].key);
+		selection_stop(p);
+		sel_job_apply(job);
+		return true;
+	}
+	if (p->kind == LIBRARY_LIST_PLAYLIST) {
+		job->ix = library_index_clone(p->ix);
+		job->indices = malloc((size_t)p->sel_count * sizeof(*job->indices));
+		if (!job->ix || !job->indices) {
+			library_index_close(job->ix); free(job->indices); path_list_free(&job->list); free(job); return false;
+		}
+		job->index_count = p->sel_count;
+		for (int i = 0; i < p->sel_count; i++) job->indices[i] = p->sel[i].index;
+		selection_stop(p);
+		pthread_t thread;
+		if (pthread_create(&thread, NULL, sel_job_main, job) != 0) {
+			library_index_close(job->ix); free(job->indices); path_list_free(&job->list); free(job); return false;
+		}
+		pthread_detach(thread);
+		return true;
+	}
+
+	job->groups.keys = calloc((size_t)p->sel_count, sizeof(*job->groups.keys));
+	if (!job->groups.keys) { path_list_free(&job->list); free(job); return false; }
+	job->groups.kind = p->kind;
+	for (int i = 0; i < p->sel_count; i++) {
+		job->groups.keys[job->groups.count++] = strdup(p->sel[i].key ? p->sel[i].key : "");
+	}
 	selection_stop(p);
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, sel_job_main, job) != 0) {
+		for (int i = 0; i < job->groups.count; i++) free(job->groups.keys[i]);
+		free(job->groups.keys);
+		path_list_free(&job->list);
+		free(job);
+		return false;
+	}
+	pthread_detach(thread);
+	return true;
 }
 
 static void sel_add_cb(lv_event_t *e) {
 	panel_t *p = lv_event_get_user_data(e);
-	if (!p || !p->selecting || p->sel_count == 0) {
-		return;
-	}
-	path_list_t list = {NULL, 0, 0};
-	sel_gather(p, &list);
-	if (list.count == 0) {
-		gui_notify_popup("playlist_cannot_add_the_tracks");
-	} else {
-		playlistpage_add_tracks((const char *const *)list.paths, list.count);
-	}
-	path_list_free(&list);
+	if (!p || !p->selecting || p->sel_count == 0) return;
+	sel_start_job(p, SEL_ACT_ADD);
 }
 
 // Each track where "add to queue" puts it, the first chosen first -- see
@@ -1741,37 +2003,14 @@ static void sel_add_cb(lv_event_t *e) {
 // next track change.
 static void sel_queue_cb(lv_event_t *e) {
 	panel_t *p = lv_event_get_user_data(e);
-	if (!p || !p->selecting || p->sel_count == 0) {
-		return;
-	}
-	path_list_t list = {NULL, 0, 0};
-	sel_gather(p, &list);
-	int queued = 0;
-	for (int i = 0; i < list.count; i++) {
-		queued += playlist_enqueue(list.paths[i]) ? 1 : 0;
-	}
-	if (queued > 0) {
-		device_state_queue_changed();
-		toast_success(queued == 1 ? "added_to_the_queue" : "queue_tracks_added");
-	} else {
-		gui_notify_popup("playlist_cannot_add_the_tracks");
-	}
-	path_list_free(&list);
+	if (!p || !p->selecting || p->sel_count == 0) return;
+	sel_start_job(p, SEL_ACT_QUEUE);
 }
 
 static void sel_fav_cb(lv_event_t *e) {
 	panel_t *p = lv_event_get_user_data(e);
-	if (!p || !p->selecting || p->sel_count == 0) {
-		return;
-	}
-	path_list_t list = {NULL, 0, 0};
-	sel_gather(p, &list);
-	if (list.count == 0) {
-		gui_notify_popup("favourites_cannot_add_the_tracks");
-	} else {
-		playlistpage_add_favourites((const char *const *)list.paths, list.count);
-	}
-	path_list_free(&list);
+	if (!p || !p->selecting || p->sel_count == 0) return;
+	sel_start_job(p, SEL_ACT_FAV);
 }
 
 static void window_update(panel_t *p);
@@ -1795,6 +2034,40 @@ static void remove_pending_free(void) {
 	remove_panel = NULL;
 }
 
+typedef struct {
+	panel_t *panel;
+	char signature[320];
+	char playlist[sizeof(((panel_t *)0)->playlist)];
+	int *positions;
+	char **paths;
+	int count;
+	int removed;
+} remove_job_t;
+
+static void remove_job_apply(void *user) {
+	remove_job_t *job = (remove_job_t *)user;
+	panel_t *p = job->panel;
+	if (p && strcmp(p->signature, job->signature) == 0) {
+		panel_refresh_stale(p);
+		window_update(p);
+	}
+	if (job->removed == job->count) toast_success(job->removed == 1 ? "medialist_track_removed" : "medialist_tracks_removed");
+	else if (job->removed > 0) toast_error("medialist_some_tracks_not_removed");
+	else gui_notify_popup("medialist_remove_failed");
+	for (int i = 0; job->paths && i < job->count; i++) free(job->paths[i]);
+	free(job->paths);
+	free(job->positions);
+	free(job);
+}
+
+static void *remove_job_main(void *arg) {
+	remove_job_t *job = (remove_job_t *)arg;
+	if (job->positions) job->removed = playlists_remove_positions(job->playlist, job->positions, job->count);
+	else job->removed = library_fav_remove_many((const char *const *)job->paths, job->count);
+	lv_async_call(remove_job_apply, job);
+	return NULL;
+}
+
 static void remove_confirmed(void *user) {
 	(void)user;
 	panel_t *p = remove_panel;
@@ -1802,26 +2075,26 @@ static void remove_confirmed(void *user) {
 		remove_pending_free();
 		return;
 	}
-	int removed = 0;
-	if (remove_positions) {
-		removed = playlists_remove_positions(p->playlist, remove_positions, remove_count);
-	} else {
-		removed = library_fav_remove_many((const char *const *)remove_paths, remove_count);
+	remove_job_t *job = calloc(1, sizeof(*job));
+	if (!job) { remove_pending_free(); return; }
+	job->panel = p;
+	snprintf(job->signature, sizeof(job->signature), "%.319s", p->signature);
+	snprintf(job->playlist, sizeof(job->playlist), "%s", p->playlist);
+	job->positions = remove_positions;
+	job->paths = remove_paths;
+	job->count = remove_count;
+	/* ownership transferred to job */
+	remove_positions = NULL;
+	remove_paths = NULL;
+	remove_count = 0;
+	remove_panel = NULL;
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, remove_job_main, job) != 0) {
+		for (int i = 0; job->paths && i < job->count; i++) free(job->paths[i]);
+		free(job->paths); free(job->positions); free(job);
+		return;
 	}
-	int wanted = remove_count;
-	remove_pending_free();
-
-	// The index behind the list has moved on; the list follows it.
-	panel_refresh_stale(p);
-	window_update(p);
-
-	if (removed == wanted) {
-		toast_success(removed == 1 ? "medialist_track_removed" : "medialist_tracks_removed");
-	} else if (removed > 0) {
-		toast_error("medialist_some_tracks_not_removed");
-	} else {
-		gui_notify_popup("medialist_remove_failed");
-	}
+	pthread_detach(thread);
 }
 
 static void sel_remove_ask(panel_t *p) {
@@ -1918,25 +2191,28 @@ static void delete_confirmed(void *user) {
 	}
 }
 
+static void sel_delete_apply(path_list_t *list, panel_t *panel) {
+	path_list_free(&delete_pending);
+	delete_pending = *list;
+	memset(list, 0, sizeof(*list));
+	delete_panel = panel;
+	if (delete_pending.count <= 0) {
+		path_list_free(&delete_pending);
+		return;
+	}
+	char message[96];
+	if (delete_pending.count == 1) snprintf(message, sizeof(message), "%s", tr("selection_one_track"));
+	else snprintf(message, sizeof(message), tr("selection_tracks_count"), delete_pending.count);
+	confirm_show("medialist_delete_tracks_question", message, "delete", delete_confirmed, NULL);
+}
+
 static void sel_delete_cb(lv_event_t *e) {
 	panel_t *p = lv_event_get_user_data(e);
 	if (!p || !p->selecting || p->sel_count == 0 || !allow_delete) {
 		return;
 	}
 	path_list_free(&delete_pending);
-	sel_gather(p, &delete_pending); // leaves the mode, as the other buttons do
-	if (delete_pending.count == 0) {
-		return;
-	}
-	delete_panel = p;
-
-	char message[96];
-	if (delete_pending.count == 1) {
-		snprintf(message, sizeof(message), "%s", tr("selection_one_track"));
-	} else {
-		snprintf(message, sizeof(message), tr("selection_tracks_count"), delete_pending.count);
-	}
-	confirm_show("medialist_delete_tracks_question", message, "delete", delete_confirmed, NULL);
+	sel_start_job(p, SEL_ACT_DELETE);
 }
 
 static void row_bind(panel_t *p, row_t *row, int index) {
@@ -2147,6 +2423,18 @@ static void window_update(panel_t *p) {
 	panel_refresh_playmarks(p);
 
 	thumbs_update(p);
+}
+
+static void page_paint(panel_t *p);
+static bool tint_from_cover(panel_t *p);
+void medialist_refresh_album_tint(void) {
+	panel_t *panels[] = {&panel_names, &panel_tracks, &panel_artist_albums};
+	for (int i = 0; i < 3; i++) {
+		panel_t *p = panels[i];
+		if (!p || !p->head) continue;
+		p->tinted = tint_from_cover(p);
+		page_paint(p);
+	}
 }
 
 void medialist_refresh_visible(void) {
@@ -3411,21 +3699,57 @@ static int menu_paths_collect(const panel_t *p, const char ***out) {
 	return usable;
 }
 
+typedef struct {
+	panel_t *panel;
+	bool shuffled;
+	library_index_t *ix;
+	library_filter_t filter;
+	char filter_value[256];
+} play_job_t;
+
+static void play_artist_finish(panel_t *p, bool shuffled, library_index_t *ix) {
+	if (!ix) return;
+	playback_mode_t shuffle_mode =
+		musicsettings_endless_shuffle() ? PLAYBACK_MODE_SHUFFLE_REPEAT : PLAYBACK_MODE_SHUFFLE;
+	playlist_set_mode(shuffled ? shuffle_mode : PLAYBACK_MODE_NORMAL);
+	int count = library_index_count(ix);
+	int start = shuffled && count > 1 ? (int)lv_rand(0, (uint32_t)(count - 1)) : 0;
+	if (!device_state_play_index(ix, start)) {
+		return; // handle taken either way
+	}
+	stamp_last_album(p);
+	player_refresh_now_playing();
+	switch_screen(player_screen);
+}
+
+static void play_artist_apply(void *user) {
+	play_job_t *job = (play_job_t *)user;
+	play_artist_finish(job->panel, job->shuffled, job->ix);
+	free(job);
+}
+
+static void *play_artist_main(void *arg) {
+	play_job_t *job = (play_job_t *)arg;
+	job->ix = library_index_open(LIBRARY_LIST_TRACKS, job->filter, job->filter_value[0] ? job->filter_value : NULL,
+								 LIBRARY_ORDER_ALBUM, false);
+	if (!job->ix || library_index_count(job->ix) <= 0) {
+		library_index_close(job->ix);
+		job->ix = NULL;
+	}
+	lv_async_call(play_artist_apply, job);
+	return NULL;
+}
+
 static void play_artist(panel_t *p, bool shuffled) {
 	if (!p) {
 		return;
 	}
 	libraryradio_stop();
 
-	// Mode first: with shuffle already on, the queue deals its random order as
-	// it is loaded, so it comes out shuffled in one step. Which of the two
-	// shuffles is the "Continuous shuffle" option -- the plain one stops at the
-	// end of the deal, the other comes round again in the same order.
-	playback_mode_t shuffle_mode =
-		musicsettings_endless_shuffle() ? PLAYBACK_MODE_SHUFFLE_REPEAT : PLAYBACK_MODE_SHUFFLE;
-	playlist_set_mode(shuffled ? shuffle_mode : PLAYBACK_MODE_NORMAL);
-
 	if (p->from_paths) {
+		playback_mode_t shuffle_mode =
+			musicsettings_endless_shuffle() ? PLAYBACK_MODE_SHUFFLE_REPEAT : PLAYBACK_MODE_SHUFFLE;
+		playlist_set_mode(shuffled ? shuffle_mode : PLAYBACK_MODE_NORMAL);
 		const char **paths = NULL;
 		int count = menu_paths_collect(p, &paths);
 		if (count == 0) {
@@ -3434,21 +3758,31 @@ static void play_artist(panel_t *p, bool shuffled) {
 		int start = shuffled && count > 1 ? (int)lv_rand(0, (uint32_t)(count - 1)) : 0;
 		device_state_play_list(paths, count, start);
 		free(paths);
-	} else {
-		library_index_t *ix = menu_tracks_open(p);
-		if (!ix) {
+		stamp_last_album(p);
+		player_refresh_now_playing();
+		switch_screen(player_screen);
+		return;
+	}
+
+	if (p->kind == LIBRARY_LIST_ALBUMS) {
+		play_job_t *job = calloc(1, sizeof(*job));
+		if (!job) return;
+		job->panel = p;
+		job->shuffled = shuffled;
+		job->filter = p->filter;
+		snprintf(job->filter_value, sizeof(job->filter_value), "%s", p->filter_value);
+		pthread_t thread;
+		if (pthread_create(&thread, NULL, play_artist_main, job) != 0) {
+			free(job);
 			return;
 		}
-		int count = library_index_count(ix);
-		int start = shuffled && count > 1 ? (int)lv_rand(0, (uint32_t)(count - 1)) : 0;
-		if (!device_state_play_index(ix, start)) {
-			return; // the handle was taken either way
-		}
+		pthread_detach(thread);
+		return;
 	}
-	stamp_last_album(p);
 
-	player_refresh_now_playing();
-	switch_screen(player_screen);
+	library_index_t *ix = menu_tracks_open(p);
+	if (!ix) return;
+	play_artist_finish(p, shuffled, ix);
 }
 
 static void play_menu_shuffle_cb(lv_event_t *e) {
@@ -3465,6 +3799,38 @@ static void play_menu_sequence_cb(lv_event_t *e) {
 	play_artist(p, false);
 }
 
+typedef struct {
+	char path[512];
+	library_index_t *ix;
+	library_filter_t filter;
+	char filter_value[256];
+} random_pick_job_t;
+
+static void queue_random_track_apply(void *user) {
+	random_pick_job_t *job = (random_pick_job_t *)user;
+	if (job->path[0] && playlist_enqueue(job->path)) {
+		device_state_queue_changed();
+		toast_success("medialist_random_track_queued");
+	}
+	free(job);
+}
+
+static void *queue_random_track_main(void *arg) {
+	random_pick_job_t *job = (random_pick_job_t *)arg;
+	if (!job->ix) {
+		job->ix = library_index_open(LIBRARY_LIST_TRACKS, job->filter, job->filter_value[0] ? job->filter_value : NULL,
+									 LIBRARY_ORDER_ALBUM, false);
+	}
+	int count = library_index_count(job->ix);
+	if (count > 0) {
+		int pick = count > 1 ? (int)lv_rand(0, (uint32_t)(count - 1)) : 0;
+		library_index_window(job->ix, pick, 1, take_one_path_cb, job->path);
+	}
+	library_index_close(job->ix);
+	lv_async_call(queue_random_track_apply, job);
+	return NULL;
+}
+
 // One of the list's tracks, chosen at random, put after what is playing.
 // Reads the one row it needs out of the handle rather than the whole list.
 static void queue_random_track(panel_t *p) {
@@ -3472,8 +3838,8 @@ static void queue_random_track(panel_t *p) {
 		return;
 	}
 
-	char path[512] = "";
 	if (p->from_paths) {
+		char path[512] = "";
 		const char **paths = NULL;
 		int count = menu_paths_collect(p, &paths);
 		if (count == 0) {
@@ -3482,23 +3848,37 @@ static void queue_random_track(panel_t *p) {
 		int pick = count > 1 ? (int)lv_rand(0, (uint32_t)(count - 1)) : 0;
 		snprintf(path, sizeof(path), "%s", paths[pick]);
 		free(paths);
-	} else {
-		library_index_t *ix = menu_tracks_open(p);
-		if (!ix) {
-			return;
+		if (path[0] && playlist_enqueue(path)) {
+			device_state_queue_changed();
+			toast_success("medialist_random_track_queued");
 		}
-		int count = library_index_count(ix);
-		int pick = count > 1 ? (int)lv_rand(0, (uint32_t)(count - 1)) : 0;
-		library_index_window(ix, pick, 1, take_one_path_cb, path);
-		library_index_close(ix);
+		return;
 	}
 
-	if (path[0] && playlist_enqueue(path)) {
-		device_state_queue_changed();
-		// Said in full: "added to the queue" alone, after a button that stands
-		// beside Play under an album's cover, reads as the whole album added.
-		toast_success("medialist_random_track_queued");
+	random_pick_job_t *job = calloc(1, sizeof(*job));
+	if (!job) return;
+	if (p->kind == LIBRARY_LIST_TRACKS || p->kind == LIBRARY_LIST_FAVOURITES || p->kind == LIBRARY_LIST_PLAYLIST ||
+		p->kind == LIBRARY_LIST_MOST_PLAYED) {
+		job->ix = library_index_clone(p->ix);
+		if (!job->ix || library_index_count(job->ix) <= 0) {
+			library_index_close(job->ix);
+			free(job);
+			return;
+		}
+	} else if (p->kind == LIBRARY_LIST_ALBUMS) {
+		job->filter = p->filter;
+		snprintf(job->filter_value, sizeof(job->filter_value), "%s", p->filter_value);
+	} else {
+		free(job);
+		return;
 	}
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, queue_random_track_main, job) != 0) {
+		library_index_close(job->ix);
+		free(job);
+		return;
+	}
+	pthread_detach(thread);
 }
 
 static void play_menu_random_track_cb(lv_event_t *e) {
@@ -3512,6 +3892,28 @@ static void play_menu_random_track_cb(lv_event_t *e) {
 // after it at random too (device_state_play_random_album). In order, whatever
 // the mode was: a mode changed while it plays then carries on to the records
 // after it, as any mode does.
+typedef struct {
+	library_filter_t filter;
+	char value[256];
+	bool ok;
+} random_album_job_t;
+
+static void play_random_album_apply(void *user) {
+	random_album_job_t *job = (random_album_job_t *)user;
+	if (job->ok) {
+		player_refresh_now_playing();
+		switch_screen(player_screen);
+	}
+	free(job);
+}
+
+static void *play_random_album_main(void *arg) {
+	random_album_job_t *job = (random_album_job_t *)arg;
+	job->ok = device_state_play_random_album(job->filter, job->value[0] ? job->value : NULL);
+	lv_async_call(play_random_album_apply, job);
+	return NULL;
+}
+
 static void play_menu_random_album_cb(lv_event_t *e) {
 	(void)e;
 	panel_t *p = play_menu_panel;
@@ -3520,11 +3922,13 @@ static void play_menu_random_album_cb(lv_event_t *e) {
 		return;
 	}
 	playlist_set_mode(PLAYBACK_MODE_NORMAL);
-	if (!device_state_play_random_album(p->filter, p->filter_value[0] ? p->filter_value : NULL)) {
-		return;
-	}
-	player_refresh_now_playing();
-	switch_screen(player_screen);
+	random_album_job_t *job = calloc(1, sizeof(*job));
+	if (!job) return;
+	job->filter = p->filter;
+	snprintf(job->value, sizeof(job->value), "%s", p->filter_value);
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, play_random_album_main, job) != 0) { free(job); return; }
+	pthread_detach(thread);
 }
 
 static void play_menu_dismiss_cb(lv_event_t *e) {
@@ -3679,20 +4083,49 @@ static void menu_playlist_remove_action(void *user) {
 	}
 }
 
-static void menu_fav_action(void *user) {
-	(void)user;
-	if (!menu_path[0]) {
-		return;
-	}
-	// No notification popup -- the change itself is the feedback.
-	bool was_favourite = library_fav_contains(menu_path);
-	library_fav_toggle(menu_path, menu_name, "");
+typedef struct {
+	panel_t *panel;
+	int index;
+	char signature[320];
+	char path[512];
+	char name[256];
+	bool was_favourite;
+} fav_toggle_job_t;
 
-	// Taken out of the favourites while looking at the favourites: the row is
-	// about to stand for something that is no longer in the list, so it goes.
-	if (was_favourite && menu_panel && menu_panel->kind == LIBRARY_LIST_FAVOURITES) {
+static void menu_fav_apply(void *user) {
+	fav_toggle_job_t *job = (fav_toggle_job_t *)user;
+	if (job->was_favourite && job->panel && job->panel->kind == LIBRARY_LIST_FAVOURITES &&
+		strcmp(job->panel->signature, job->signature) == 0) {
+		/* restore menu context for row drop helper */
+		menu_panel = job->panel;
+		menu_index = job->index;
+		snprintf(menu_path, sizeof(menu_path), "%s", job->path);
 		menu_drop_row_if_listed();
 	}
+	free(job);
+}
+
+static void *menu_fav_main(void *arg) {
+	fav_toggle_job_t *job = (fav_toggle_job_t *)arg;
+	job->was_favourite = library_fav_contains(job->path);
+	library_fav_toggle(job->path, job->name, "");
+	lv_async_call(menu_fav_apply, job);
+	return NULL;
+}
+
+static void menu_fav_action(void *user) {
+	(void)user;
+	if (!menu_path[0]) return;
+	fav_toggle_job_t *job = calloc(1, sizeof(*job));
+	if (!job) return;
+	job->panel = menu_panel;
+	job->index = menu_index;
+	if (menu_panel) snprintf(job->signature, sizeof(job->signature), "%.319s", menu_panel->signature);
+	snprintf(job->path, sizeof(job->path), "%s", menu_path);
+	snprintf(job->name, sizeof(job->name), "%s", menu_name);
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, menu_fav_main, job) != 0) { free(job); return; }
+	pthread_detach(thread);
 }
 
 static void menu_playlist_action(void *user) {
@@ -3719,6 +4152,17 @@ static void menu_queue_action(void *user) {
 	}
 }
 
+static void menu_play_next_action(void *user) {
+	(void)user;
+	if (!menu_path[0]) {
+		return;
+	}
+	if (playlist_insert_next(menu_path)) {
+		device_state_queue_changed();
+		toast_success("added_to_the_queue");
+	}
+}
+
 static void menu_details_action(void *user) {
 	(void)user;
 	if (menu_path[0]) {
@@ -3737,6 +4181,57 @@ static void menu_album_action(void *user) {
 	if (menu_album[0]) {
 		medialist_open(menu_album, LIBRARY_LIST_TRACKS, LIBRARY_FILTER_ALBUM, menu_album);
 	}
+}
+
+typedef struct {
+	panel_t *panel;
+	int index;
+	char signature[320];
+	char path[512];
+	char name[256];
+	char album[256];
+	bool is_fav;
+	bool has_album;
+} menu_open_job_t;
+
+static void menu_open_apply(void *user) {
+	menu_open_job_t *job = (menu_open_job_t *)user;
+	panel_t *p = job->panel;
+	if (p && strcmp(p->signature, job->signature) == 0) {
+		row_t *row = NULL;
+		for (int i = 0; i < ROW_POOL; i++) {
+			if (p->rows[i].index == job->index) { row = &p->rows[i]; break; }
+		}
+		if (row && row->menu_btn && row->index == job->index) {
+			snprintf(menu_path, sizeof(menu_path), "%s", job->path);
+			snprintf(menu_name, sizeof(menu_name), "%s", job->name);
+			snprintf(menu_album, sizeof(menu_album), "%s", job->album);
+			menu_panel = p;
+			menu_index = job->index;
+			popover_item_t items[6];
+			int n = 0;
+			items[n++] = (popover_item_t){job->is_fav ? "remove_from_favourites" : "medialist_add_to_favourites", menu_fav_action, NULL};
+			items[n++] = (popover_item_t){"play_next", menu_play_next_action, NULL};
+			items[n++] = (popover_item_t){"add_to_queue", menu_queue_action, NULL};
+			if (p->playlist[0]) items[n++] = (popover_item_t){"medialist_remove_from_playlist", menu_playlist_remove_action, NULL};
+			else items[n++] = (popover_item_t){"add_to_playlist", menu_playlist_action, NULL};
+			if (job->has_album && !(p->filter == LIBRARY_FILTER_ALBUM && library_album_same(p->filter_value, menu_album))) {
+				items[n++] = (popover_item_t){"show_album", menu_album_action, NULL};
+			}
+			items[n++] = (popover_item_t){"details", menu_details_action, NULL};
+			popover_show(row->menu_btn, items, n);
+		}
+	}
+	free(job);
+}
+
+static void *menu_open_main(void *arg) {
+	menu_open_job_t *job = (menu_open_job_t *)arg;
+	job->is_fav = library_fav_contains(job->path);
+	job->has_album = library_track_album_value(job->path, job->album, sizeof(job->album));
+	if (!job->has_album) job->album[0] = '\0';
+	lv_async_call(menu_open_apply, job);
+	return NULL;
 }
 
 static void menu_btn_cb(lv_event_t *e) {
@@ -3764,43 +4259,19 @@ static void menu_btn_cb(lv_event_t *e) {
 		return;
 	}
 
-	snprintf(menu_path, sizeof(menu_path), "%s", row_path);
-	snprintf(menu_name, sizeof(menu_name), "%s", row_name ? row_name : "");
-	menu_panel = p;
-	menu_index = index;
-
-	menu_album[0] = '\0';
-	if (!library_track_album_value(menu_path, menu_album, sizeof(menu_album))) {
-		menu_album[0] = '\0';
+	menu_open_job_t *job = calloc(1, sizeof(*job));
+	if (!job) return;
+	job->panel = p;
+	job->index = index;
+	snprintf(job->signature, sizeof(job->signature), "%.319s", p->signature);
+	snprintf(job->path, sizeof(job->path), "%s", row_path);
+	snprintf(job->name, sizeof(job->name), "%s", row_name ? row_name : "");
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, menu_open_main, job) != 0) {
+		free(job);
+		return;
 	}
-
-	popover_item_t items[5];
-	int n = 0;
-	// The two "add to" lines stay next to each other: they are the same kind
-	// of thing, and reading past one to reach the other is friction with no
-	// reason behind it. "Show album" goes with "Details" instead, both being
-	// ways of finding out more about the track rather than doing something to
-	// it.
-	items[n++] = (popover_item_t){
-		library_fav_contains(menu_path) ? "remove_from_favourites" : "medialist_add_to_favourites", menu_fav_action, NULL};
-	items[n++] = (popover_item_t){"add_to_queue", menu_queue_action, NULL};
-	// Inside a playlist the useful action is the opposite one: this list is
-	// where the track already is, so offering to file it somewhere else while
-	// looking at it would be the wrong way round.
-	if (p->playlist[0]) {
-		items[n++] = (popover_item_t){"medialist_remove_from_playlist", menu_playlist_remove_action, NULL};
-	} else {
-		items[n++] = (popover_item_t){"add_to_playlist", menu_playlist_action, NULL};
-	}
-
-	// Only when there is an album to show, and not when this list already IS
-	// that album: offering to open the page already on screen is noise.
-	if (menu_album[0] && !(p->filter == LIBRARY_FILTER_ALBUM && library_album_same(p->filter_value, menu_album))) {
-		items[n++] = (popover_item_t){"show_album", menu_album_action, NULL};
-	}
-
-	items[n++] = (popover_item_t){"details", menu_details_action, NULL};
-	popover_show(button, items, n);
+	pthread_detach(thread);
 }
 
 // ---------------------------------------------------------------------------
@@ -4280,28 +4751,38 @@ static void disc_heads_place(panel_t *p) {
 // and the list disagree about how many tracks the album has -- a scan between
 // the two reads -- the list stays plain rather than putting a heading over the
 // wrong row.
-static void album_places_load(panel_t *p) {
+typedef struct {
+	panel_t *panel;
+	unsigned serial;
+	int count;
+	char filter_value[256];
+	uint16_t *disc;
+	uint16_t *track;
+	bool ok;
+} album_places_req_t;
+
+static unsigned album_places_serial;
+
+static void album_places_apply(void *user) {
+	album_places_req_t *req = (album_places_req_t *)user;
+	panel_t *p = req->panel;
+	bool match = p && panel_is_album(p) && p->count == req->count &&
+				 strcmp(p->filter_value, req->filter_value) == 0 &&
+				 req->serial == album_places_serial;
+	if (!match || !req->ok || !req->disc || !req->track) {
+		free(req->disc);
+		free(req->track);
+		free(req);
+		return;
+	}
+
 	disc_heads_clear(p);
-	if (p->count <= 0 || p->count > ALBUM_PLACES_MAX) {
-		return;
-	}
-
-	uint16_t *disc = malloc((size_t)p->count * sizeof(*disc));
-	uint16_t *track = malloc((size_t)p->count * sizeof(*track));
-	if (!disc || !track ||
-		library_album_places(p->filter_value, disc, track, p->count) != p->count) {
-		free(disc);
-		free(track);
-		return;
-	}
-
+	uint16_t *disc = req->disc;
+	uint16_t *track = req->track;
 	int runs = 1;
 	for (int i = 1; i < p->count; i++) {
-		if (disc[i] != disc[i - 1]) {
-			runs++;
-		}
+		if (disc[i] != disc[i - 1]) runs++;
 	}
-
 	if (runs >= 2 && runs <= DISC_HEAD_MAX) {
 		p->disc_first = malloc((size_t)runs * sizeof(*p->disc_first));
 		p->disc_no = malloc((size_t)runs * sizeof(*p->disc_no));
@@ -4322,30 +4803,58 @@ static void album_places_load(panel_t *p) {
 				lv_label_set_text(head, text);
 				lv_obj_add_style(head, &theme_style_text_dim, 0);
 				lv_obj_set_style_text_font(head, &font_ui_20_bold, 0);
-				if (p->tinted) {
-					lv_obj_set_style_text_color(head, p->tint_dim, 0);
-				}
+				if (p->tinted) lv_obj_set_style_text_color(head, p->tint_dim, 0);
 				lv_obj_set_clickable(head, false);
 				p->disc_heads[i] = head;
 				p->disc_count = i + 1;
 			}
 			disc_heads_place(p);
 		} else {
-			free(p->disc_first);
-			free(p->disc_no);
-			free(p->disc_heads);
-			p->disc_first = NULL;
-			p->disc_no = NULL;
-			p->disc_heads = NULL;
+			free(p->disc_first); free(p->disc_no); free(p->disc_heads);
+			p->disc_first = NULL; p->disc_no = NULL; p->disc_heads = NULL;
 		}
 	}
 	free(disc);
-
 	if (album_head) {
+		free(p->track_no);
 		p->track_no = track;
+		/* track numbers changed; rebind visible rows */
+		for (int i = 0; i < ROW_POOL; i++) p->rows[i].index = -2;
+		window_update(p);
 	} else {
 		free(track);
 	}
+	free(req);
+}
+
+static void *album_places_main(void *arg) {
+	album_places_req_t *req = (album_places_req_t *)arg;
+	req->ok = library_album_places(req->filter_value, req->disc, req->track, req->count) == req->count;
+	lv_async_call(album_places_apply, req);
+	return NULL;
+}
+
+static void album_places_load(panel_t *p) {
+	disc_heads_clear(p);
+	free(p->track_no);
+	p->track_no = NULL;
+	if (p->count <= 0 || p->count > ALBUM_PLACES_MAX) return;
+	album_places_req_t *req = calloc(1, sizeof(*req));
+	if (!req) return;
+	req->panel = p;
+	req->serial = ++album_places_serial;
+	req->count = p->count;
+	snprintf(req->filter_value, sizeof(req->filter_value), "%s", p->filter_value);
+	req->disc = malloc((size_t)p->count * sizeof(*req->disc));
+	req->track = malloc((size_t)p->count * sizeof(*req->track));
+	if (!req->disc || !req->track) {
+		free(req->disc); free(req->track); free(req); return;
+	}
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, album_places_main, req) != 0) {
+		free(req->disc); free(req->track); free(req); return;
+	}
+	pthread_detach(thread);
 }
 
 // ---------------------------------------------------------------------------
@@ -4369,6 +4878,8 @@ static int tint_luma(lv_color_t c) { return (c.red * 299 + c.green * 587 + c.blu
 // Works the page's colours out of the sleeve on the head. False when there is
 // no sleeve to take them from.
 static bool tint_from_cover(panel_t *p) {
+	int strength = (int)config_get_int("library", "album_tint_strength", 2);
+	if (strength <= 0) return false;
 	if (!p->head_has_cover) {
 		return false;
 	}
@@ -4390,8 +4901,13 @@ static bool tint_from_cover(panel_t *p) {
 	// A light page is never darker than its colour: a yellow taken down to
 	// the sleeve's brightness turns to mustard.
 	int now = (r * 299 + g * 587 + b * 114) / 1000;
-	int want = light ? LV_CLAMP(TINT_LIGHT_MIN, LV_MAX(luma, now), TINT_LIGHT_MAX)
-					 : LV_CLAMP(TINT_DARK_MIN, luma * 3 / 4, TINT_DARK_MAX);
+	bool ui_dark = theme_is_dark();
+	int light_min = ui_dark ? 130 : 196;
+	int light_max = ui_dark ? 148 : 200;
+	int dark_min  = ui_dark ? 30  : 80;
+	int dark_max  = ui_dark ? 52  : 120;
+	int want = light ? LV_CLAMP(light_min, LV_MAX(luma, now), light_max)
+					 : LV_CLAMP(dark_min, luma * 3 / 4, dark_max);
 
 	// To that brightness without moving the hue: down by a plain ratio, up by
 	// walking every channel the same fraction of the way to white.
@@ -4420,6 +4936,10 @@ static bool tint_from_cover(panel_t *p) {
 	}
 
 	p->tint_bg = lv_color_make((uint8_t)LV_CLAMP(0, r, 255), (uint8_t)LV_CLAMP(0, g, 255), (uint8_t)LV_CLAMP(0, b, 255));
+	if (strength == 1) {
+		/* subtle: keep hue, pull toward theme surface */
+		p->tint_bg = lv_color_mix(p->tint_bg, theme()->screen_bg, 96);
+	}
 	// The ink from the colour actually reached, not from the plan: the two
 	// agree, and if they ever did not the text would still be readable.
 	p->tint_ink = tint_luma(p->tint_bg) >= TINT_LIGHT_FROM ? lv_color_hex(0x161616) : lv_color_white();
@@ -4556,7 +5076,9 @@ static void head_clear(panel_t *p) {
 		p->head_has_cover = false;
 	}
 	p->head_cover_requested = false;
+	p->head_cover_fetching = false;
 	p->head_cover_settled = false;
+	p->head_cover_try = 0;
 	p->head_height = 0;
 	p->head_title_top = 0;
 	p->head_titled = false;
@@ -4669,11 +5191,15 @@ static lv_obj_t *head_play_button(lv_obj_t *parent, lv_event_cb_t cb, panel_t *p
 // The head above an album's tracks: its cover, title, artist, genre and year,
 // and the three ways to start it. Built for the album being opened and thrown
 // away with it.
+static void head_cover_request_first(panel_t *p);
+static void head_show_image(panel_t *p, const cover_image_t *image);
 static void head_build(panel_t *p) {
 	head_clear(p);
 
-	library_album_info_t info;
-	library_album_info(p->filter_value, &info);
+	library_album_info_t info = p->album_info;
+	if (!p->album_info_valid) {
+		memset(&info, 0, sizeof(info));
+	}
 
 	int width = (int)p->cfg->screen_width - 2 * (int)p->cfg->padding;
 
@@ -4763,6 +5289,8 @@ static void head_build(panel_t *p) {
 	// (head_follow).
 	p->head_titled = false;
 	lv_label_set_text(p->title_label, "");
+	p->head_cover_try = 0;
+	p->head_cover_fetching = false;
 
 	// The cover of the first track, which is what the Albums list shows for
 	// the record too.
@@ -4775,18 +5303,23 @@ static void head_build(panel_t *p) {
 	// played comes straight from the player's table, and one shown here first
 	// is in it when it plays.
 	char path[512] = "";
-	if (row_path_copy(p, 0, path, sizeof(path)) && head_from_player(p, path)) {
+	bool have_path = row_path_copy(p, 0, path, sizeof(path));
+	if (!have_path && p->ix && p->count > 0) {
+		/* Sync single-row read avoids async hop/flicker (cheap indexed DB read). */
+		library_index_window(p->ix, 0, 1, take_one_path_cb, path);
+		have_path = path[0] != '\0';
+	}
+	if (have_path && head_from_player(p, path)) {
 		p->head_cover_requested = true;
 		p->head_cover_settled = true;
-	} else if (path[0]) {
-		int player_w = 0, player_h = 0;
-		player_cover_box(&player_w, &player_h);
-		if (player_w > 0 && player_h > 0) {
-			coverloader_request_shared(COVERLOADER_ALBUM_HEAD, path, HEAD_COVER_SIZE, player_w, player_h);
-		} else {
-			coverloader_request(COVERLOADER_ALBUM_HEAD, path, HEAD_COVER_SIZE);
-		}
+	} else if (have_path) {
+		/* Use plain thumb load (same as album list) - shared path can miss. */
+		coverloader_request(COVERLOADER_ALBUM_HEAD, path, HEAD_COVER_SIZE);
 		p->head_cover_requested = true;
+		{ bool fin=false; cover_image_t img; if (coverloader_take(COVERLOADER_ALBUM_HEAD, &img, &fin)) { head_show_image(p, &img); p->head_cover_settled = true; }
+		  else if (fin) { p->head_cover_requested = false; if (p->head_cover_try + 1 < p->count && p->head_cover_try < 5) { p->head_cover_try++; head_cover_request_first(p); } else { p->head_cover_settled = true; } } }
+	} else if (p->ix && p->count > 0) {
+		head_cover_request_first(p); /* async fallback */
 	} else {
 		p->head_cover_settled = true;
 	}
@@ -4823,25 +5356,78 @@ static void head_show_image(panel_t *p, const cover_image_t *image) {
 static bool head_from_player(panel_t *p, const char *first_path) {
 	device_state_t state;
 	device_state_get(&state);
-	char album[256];
-	if (!state.current_file[0] || !library_track_album_value(state.current_file, album, sizeof(album)) ||
-		!library_album_same(album, p->filter_value)) {
-		return false;
-	}
+	if (!state.current_file[0] || !first_path || !first_path[0]) return false;
+	/* Only reuse player cover for exact same track; avoids UI-thread DB album lookup. */
+	if (strcmp(state.current_file, first_path) != 0) return false;
 	cover_image_t image;
 	uint64_t shown = 0;
-	if (!player_cover_copy(HEAD_COVER_SIZE, &image, &shown)) {
-		return false;
-	}
+	if (!player_cover_copy(HEAD_COVER_SIZE, &image, &shown)) return false;
 	head_show_image(p, &image);
-	uint64_t first = 0;
-	return shown != 0 && cover_known_id(first_path, &first) && first == shown;
+	return true;
+}
+
+typedef struct { panel_t *panel; unsigned serial; char signature[320]; char path[512]; library_index_t *ix; bool ok; int row; } head_cover_req_t;
+static unsigned head_cover_serial;
+static void head_cover_apply(void *user) {
+	head_cover_req_t *req = (head_cover_req_t *)user;
+	panel_t *p = req->panel;
+	bool mine = p && req->serial == head_cover_serial && strcmp(p->signature, req->signature) == 0;
+	if (p && req->serial == head_cover_serial) p->head_cover_fetching = false;
+	if (mine && req->ok && p->head && !p->head_cover_settled) {
+		if (head_from_player(p, req->path)) {
+			p->head_cover_requested = true;
+			p->head_cover_settled = true;
+		} else {
+			/* Use plain thumb load (same as album list) - shared path can miss. */
+			coverloader_request(COVERLOADER_ALBUM_HEAD, req->path, HEAD_COVER_SIZE);
+			p->head_cover_requested = true;
+			{ bool fin=false; cover_image_t img; if (coverloader_take(COVERLOADER_ALBUM_HEAD, &img, &fin)) { head_show_image(p, &img); p->head_cover_settled = true; }
+			  else if (fin) { p->head_cover_requested = false; /* retry next row */ if (p->head_cover_try + 1 < p->count && p->head_cover_try < 5) { p->head_cover_try++; head_cover_request_first(p); } else { p->head_cover_settled = true; } }
+			  else if (thumb_timer) lv_timer_resume(thumb_timer); }
+		}
+	} else if (mine && !p->head_cover_settled && p->head && p->head_cover_try + 1 < p->count && p->head_cover_try < 5) {
+		/* no path for this row; try next */
+		p->head_cover_try++;
+		head_cover_request_first(p);
+	} else if (mine && !p->head_cover_settled && p->head) {
+		p->head_cover_settled = true;
+	}
+	free(req);
+}
+static void *head_cover_main(void *arg) {
+	head_cover_req_t *req = (head_cover_req_t *)arg;
+	library_index_window(req->ix, req->row, 1, take_one_path_cb, req->path);
+	req->ok = req->path[0] != '\0';
+	library_index_close(req->ix);
+	lv_async_call(head_cover_apply, req);
+	return NULL;
+}
+static void head_cover_request_first(panel_t *p) {
+	if (!p || !p->ix || p->count <= 0 || p->head_cover_requested || p->head_cover_fetching || p->head_cover_settled) return;
+	int row = p->head_cover_try;
+	if (row >= p->count) { p->head_cover_settled = true; return; }
+	head_cover_req_t *req = calloc(1, sizeof(*req));
+	if (!req) return;
+	req->panel = p; req->serial = ++head_cover_serial; snprintf(req->signature, sizeof(req->signature), "%.319s", p->signature);
+	req->row = row;
+	req->ix = library_index_clone(p->ix);
+	if (!req->ix) { free(req); return; }
+	p->head_cover_fetching = true;
+	pthread_t th; if (pthread_create(&th, NULL, head_cover_main, req) != 0) { library_index_close(req->ix); free(req); p->head_cover_fetching = false; return; }
+	pthread_detach(th);
+	if (thumb_timer) lv_timer_resume(thumb_timer); /* poll/apply will continue */
 }
 
 // Collects the head's picture once the worker has it, and paints the page in
 // its colours. True while it is still coming.
 static bool head_poll(panel_t *p) {
-	if (!p->head || !p->head_cover_requested || p->head_cover_settled) {
+	if (!p->head || p->head_cover_settled) {
+		return false;
+	}
+	if (p->head_cover_fetching) {
+		return true; /* async path lookup in flight */
+	}
+	if (!p->head_cover_requested) {
 		return false;
 	}
 	bool finished = false;
@@ -4852,6 +5438,14 @@ static bool head_poll(panel_t *p) {
 		return false;
 	}
 	if (finished) {
+		/* first track may lack art; try a few more before giving up */
+		if (p->head_cover_try + 1 < p->count && p->head_cover_try < 5) {
+			p->head_cover_try++;
+			p->head_cover_requested = false;
+			p->head_cover_settled = false;
+			head_cover_request_first(p);
+			return true;
+		}
 		p->head_cover_settled = true; // no artwork: the glyph stays, and the theme's colours
 		return false;
 	}
@@ -5122,6 +5716,91 @@ bool medialist_step_back_to_player(void) {
 	return true;
 }
 
+typedef struct {
+	panel_t *panel;
+	unsigned serial;
+	char signature[600];
+	bool same_list;
+	bool step_back;
+	int step_scroll;
+	library_list_t kind;
+	library_filter_t filter;
+	char filter_value[256];
+	char album_artist[256];
+	library_album_info_t album_info;
+	bool album_info_valid;
+	library_order_t order;
+	bool desc;
+	library_index_t *ix;
+	int count;
+} open_req_t;
+
+static void panel_finish_open(panel_t *p, bool same_list, bool step_back, int step_scroll) {
+	bool artist_albums =
+		p->kind == LIBRARY_LIST_ALBUMS && (p->filter == LIBRARY_FILTER_ARTIST || p->filter == LIBRARY_FILTER_ALBUM_ARTIST ||
+										   p->filter == LIBRARY_FILTER_GENRE || p->filter == LIBRARY_FILTER_YEAR);
+	bool sortable = (p->kind == LIBRARY_LIST_TRACKS && p->filter == LIBRARY_FILTER_NONE) ||
+					(p->kind == LIBRARY_LIST_ALBUMS && !artist_albums) || p->kind == LIBRARY_LIST_ARTISTS ||
+					p->kind == LIBRARY_LIST_ALBUM_ARTISTS;
+	bool by_date = sort_by_date(p) || sort_by_year(p);
+
+	album_extras_clear(p);
+	album_extras_build(p);
+	lv_obj_set_height(p->body, body_height(p));
+	lv_obj_set_hidden(p->empty, p->count != 0);
+	p->index_wanted = !by_date && ((p->kind == LIBRARY_LIST_TRACKS && p->filter == LIBRARY_FILTER_NONE) ||
+								   (p->kind == LIBRARY_LIST_ALBUMS && !artist_albums) || p->kind == LIBRARY_LIST_ARTISTS ||
+								   p->kind == LIBRARY_LIST_ALBUM_ARTISTS);
+	index_rebuild(p, p->index_wanted, sortable && sort_is_desc(p->kind));
+
+	lv_obj_update_layout(p->list);
+	int view_height = lv_obj_get_height(p->list);
+	int target_scroll = same_list ? p->saved_scroll : 0;
+	int current = current_row(p);
+	if (current >= 0) {
+		target_scroll = row_y(p, current) - (view_height - ROW_HEIGHT) / 2;
+		if (target_scroll < 0) target_scroll = 0;
+	}
+	if (step_back && step_scroll >= 0) target_scroll = step_scroll;
+	int max_scroll = body_height(p) - view_height;
+	if (target_scroll > max_scroll) target_scroll = max_scroll > 0 ? max_scroll : 0;
+	lv_obj_scroll_to_y(p->list, target_scroll, LV_ANIM_OFF);
+	p->saved_scroll = target_scroll;
+	head_follow(p);
+	window_update(p);
+}
+
+static void open_req_apply(void *user) {
+	open_req_t *req = (open_req_t *)user;
+	panel_t *p = req->panel;
+	bool apply = p->open_req_pending && p->open_req_serial == req->serial && strcmp(p->signature, req->signature) == 0;
+	if (apply) {
+		p->open_req_pending = false;
+		library_index_close(p->ix);
+		p->ix = req->ix;
+		p->count = req->count;
+		snprintf(p->album_artist, sizeof(p->album_artist), "%.127s", req->album_artist);
+		p->album_info = req->album_info;
+		p->album_info_valid = req->album_info_valid;
+		panel_finish_open(p, req->same_list, req->step_back, req->step_scroll);
+	} else {
+		library_index_close(req->ix);
+	}
+	free(req);
+}
+
+static void *open_req_main(void *arg) {
+	open_req_t *req = (open_req_t *)arg;
+	if (req->kind == LIBRARY_LIST_TRACKS && req->filter == LIBRARY_FILTER_ALBUM) {
+		library_album_artist(req->filter_value, req->album_artist, sizeof(req->album_artist));
+		req->album_info_valid = library_album_info(req->filter_value, &req->album_info);
+	}
+	req->ix = library_index_open(req->kind, req->filter, req->filter_value[0] ? req->filter_value : NULL, req->order, req->desc);
+	req->count = library_index_count(req->ix);
+	lv_async_call(open_req_apply, req);
+	return NULL;
+}
+
 void medialist_open(const char *title, library_list_t kind, library_filter_t filter, const char *filter_value) {
 	last_stacked = NULL;
 	last_unchanged = NULL;
@@ -5164,11 +5843,9 @@ void medialist_open(const char *title, library_list_t kind, library_filter_t fil
 	// Callers hand an album's value in as its title as well; the heading shows
 	// the name.
 	library_album_title(title, p->title, sizeof(p->title));
-	if (kind == LIBRARY_LIST_TRACKS && filter == LIBRARY_FILTER_ALBUM) {
-		library_album_artist(p->filter_value, p->album_artist, sizeof(p->album_artist));
-	} else {
-		p->album_artist[0] = '\0';
-	}
+	p->album_artist[0] = '\0'; /* filled async for album track lists */
+	p->album_info_valid = false;
+	memset(&p->album_info, 0, sizeof(p->album_info));
 
 	// Coming back to the very list that was open before? Then put the user
 	// back where they left it instead of at the top.
@@ -5246,7 +5923,6 @@ void medialist_open(const char *title, library_list_t kind, library_filter_t fil
 		lv_obj_set_style_image_recolor(lv_obj_get_child(p->reverse_btn, 0),
 									   fav_reversed ? theme()->accent : theme()->text_primary, 0);
 	}
-	bool by_date = sort_by_date(p) || sort_by_year(p);
 	sort_icon_paint(p);
 	lv_obj_move_foreground(p->corner);
 
@@ -5261,6 +5937,7 @@ void medialist_open(const char *title, library_list_t kind, library_filter_t fil
 	library_order_t order = LIBRARY_ORDER_DEFAULT;
 	bool sort_desc = false;
 	sort_order_for(kind, filter, &order, &sort_desc);
+	open_force_recently_added = false;
 
 	// Z-A is the same list read backwards. The database has already done the
 	// hard part -- the collation groups by script, folds case and accents and
@@ -5282,67 +5959,46 @@ void medialist_open(const char *title, library_list_t kind, library_filter_t fil
 	p->from_paths = false;
 	p->list_order = order;
 	p->list_desc = desc;
-	p->ix = library_index_open(kind, filter, filter_value, order, desc);
-	p->count = library_index_count(p->ix);
-
-	// One album: the head, when it is on, and the disc headings.
+	p->ix = NULL;
+	p->count = 0;
 	album_extras_clear(p);
-	album_extras_build(p);
-
 	lv_obj_set_height(p->body, body_height(p));
-	if (p->count == 0) {
+	lv_obj_set_hidden(p->empty, true); // filled async; avoids empty flash
+	p->index_wanted = false;
+	index_rebuild(p, false, false);
+
+	open_req_t *req = calloc(1, sizeof(*req));
+	if (!req) {
 		lv_obj_set_hidden(p->empty, false);
-	} else {
-		lv_obj_set_hidden(p->empty, true);
+		return;
 	}
-
-	// The A-Z strip, on the two long flat lists: all the tracks and all the
-	// records. The others are either short (an artist's albums) or not filed by
-	// letter at all (an artist's tracks gathered by record, Favourites in the
-	// order they were starred), and a strip of letters on those would point at
-	// rows that are not where it says.
-	p->index_wanted = !by_date && ((kind == LIBRARY_LIST_TRACKS && filter == LIBRARY_FILTER_NONE) ||
-								   (kind == LIBRARY_LIST_ALBUMS && !artist_albums) || kind == LIBRARY_LIST_ARTISTS ||
-								   kind == LIBRARY_LIST_ALBUM_ARTISTS);
-	index_rebuild(p, p->index_wanted, sortable && sort_is_desc(kind));
-
-	// The list's real height before anything is worked out from it. Until its
-	// screen has been shown once nothing has laid it out, and the height LVGL
-	// reports is the few dozen pixels every object starts at: a row centred on
-	// that would sit at the top of the page, under the heading.
-	lv_obj_update_layout(p->list);
-	int view_height = lv_obj_get_height(p->list);
-
-	// The same list resumes at its old scroll position; a different one
-	// starts at the top -- unless it opens on what is playing.
-	int target_scroll = same_list ? p->saved_scroll : 0;
-	int current = current_row(p);
-	if (current >= 0) {
-		// In the middle of the screen rather than at the top, so the rows
-		// around it show where in the list it is.
-		target_scroll = row_y(p, current) - (view_height - ROW_HEIGHT) / 2;
-		if (target_scroll < 0) {
-			target_scroll = 0;
-		}
-	}
-	// The step back: where the list was left, playing track or not.
-	if (opening_step_back && step_back_scroll >= 0) {
-		target_scroll = step_back_scroll;
-	}
-	int max_scroll = body_height(p) - view_height;
-	if (target_scroll > max_scroll) {
-		target_scroll = max_scroll > 0 ? max_scroll : 0;
-	}
-	lv_obj_scroll_to_y(p->list, target_scroll, LV_ANIM_OFF);
-	p->saved_scroll = target_scroll;
-	head_follow(p);
-	window_update(p);
+	req->panel = p;
+	req->serial = ++p->open_req_serial;
+	snprintf(req->signature, sizeof(req->signature), "%s", signature);
+	req->same_list = same_list;
+	req->step_back = opening_step_back;
+	req->step_scroll = step_back_scroll;
+	req->kind = kind;
+	req->filter = filter;
+	snprintf(req->filter_value, sizeof(req->filter_value), "%s", filter_value ? filter_value : "");
+	req->order = order;
+	req->desc = desc;
+	p->open_req_pending = true;
 
 	if (open_replacing) {
 		switch_screen_no_history(p->screen);
 	} else {
 		switch_screen(p->screen);
 	}
+
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, open_req_main, req) != 0) {
+		p->open_req_pending = false;
+		free(req);
+		lv_obj_set_hidden(p->empty, false);
+		return;
+	}
+	pthread_detach(thread);
 }
 
 // A track list built from paths handed in rather than queried: a playlist's

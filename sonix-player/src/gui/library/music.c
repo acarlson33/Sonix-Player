@@ -3,6 +3,7 @@
 #include "lvgl/lvgl.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "src/gui/library/browser.h"
@@ -45,6 +46,29 @@ static void open_most_played(void) {
 static void open_browse(void) { switch_screen(browser_screen); }
 static void open_playlists(void) { playlistpage_open(); }
 static void open_radio(void) { radiolibrary_open(); }
+static void open_recently_added(void) { medialist_open_recently_added(); }
+
+static void open_history(void) {
+	library_history_item_t *items = NULL;
+	int n = library_history_items(&items);
+	if (n <= 0 || !items) { medialist_open_paths(tr("music_history"), NULL, NULL, NULL, 0, NULL); free(items); return; }
+	int cap = n > 300 ? 300 : n;
+	const char **paths = calloc((size_t)cap, sizeof(*paths));
+	const char **names = calloc((size_t)cap, sizeof(*names));
+	char (*pathbuf)[1024] = calloc((size_t)cap, sizeof(*pathbuf));
+	char (*namebuf)[512] = calloc((size_t)cap, sizeof(*namebuf));
+	if (!paths || !names || !pathbuf || !namebuf) { free(items); free(paths); free(names); free(pathbuf); free(namebuf); return; }
+	int out = 0;
+	for (int i = n - 1; i >= 0 && out < cap; i--) { /* newest first */
+		if (!library_history_entry(items[i].id, pathbuf[out], sizeof(pathbuf[out]), namebuf[out], sizeof(namebuf[out]))) continue;
+		if (!pathbuf[out][0]) continue;
+		paths[out] = pathbuf[out];
+		names[out] = namebuf[out][0] ? namebuf[out] : NULL;
+		out++;
+	}
+	medialist_open_paths(tr("music_history"), paths, names, NULL, out, NULL);
+	free(items); free(paths); free(names); free(pathbuf); free(namebuf);
+}
 
 static lv_obj_t *tile_grid;
 static gui_config_t *grid_cfg;
@@ -77,6 +101,8 @@ static const struct {
 	[MUSIC_TILE_PLAYLISTS] = {"playlists", {"playlists", &icon_menu_playlist, NULL, open_playlists}},
 	[MUSIC_TILE_BROWSE] = {"browse", {"music_browse", &icon_menu_explorer, NULL, open_browse}},
 	[MUSIC_TILE_RADIO] = {"radio", {"music_radio", &icon_menu_radio, NULL, open_radio}},
+	[MUSIC_TILE_RECENTLY_ADDED] = {"recently_added", {"music_recently_added", &icon_menu_all, NULL, open_recently_added}},
+	[MUSIC_TILE_HISTORY] = {"history", {"music_history", &icon_menu_most_played, NULL, open_history}},
 };
 
 static music_tile_t in_use[MUSIC_TILE_COUNT];

@@ -228,13 +228,15 @@ typedef enum {
 	QUALITY_MP3_HIGH,
 	QUALITY_AAC_LOW,
 	QUALITY_AAC_HIGH,
+	QUALITY_OGG,
+	QUALITY_OPUS,
 	QUALITY_COUNT,
 } station_quality_t;
 
-// Light theme, then dark: the same four, a step lighter on the dark cards.
+// Light theme, then dark: the same set, a step lighter on the dark cards.
 static const uint32_t QUALITY_COLOURS[2][QUALITY_COUNT] = {
-	{0xC47A5A, 0x6A9B78, 0xB56F7C, 0x5B9696},
-	{0xD99A7A, 0x82B894, 0xD18A98, 0x78B5B5},
+	{0xC47A5A, 0x6A9B78, 0xB56F7C, 0x5B9696, 0x8A74B8, 0x6F86C8},
+	{0xD99A7A, 0x82B894, 0xD18A98, 0x78B5B5, 0xA893D4, 0x8FA4E0},
 };
 
 // Whether `codec` names AAC in any of the directory's spellings: "AAC",
@@ -249,6 +251,12 @@ static bool codec_is_aac(const char *codec) {
 }
 
 static station_quality_t station_quality(const radio_station_t *s) {
+	if (strncasecmp(s->codec, "OPUS", 4) == 0) {
+		return QUALITY_OPUS;
+	}
+	if (strncasecmp(s->codec, "OGG", 3) == 0 || strncasecmp(s->codec, "VORBIS", 6) == 0) {
+		return QUALITY_OGG;
+	}
 	if (s->bitrate <= 0) {
 		return QUALITY_NONE;
 	}
@@ -479,13 +487,21 @@ static void row_bind(row_t *row, int index) {
 		hide(row->quality);
 	}
 	bool with_code = page_is_search && list_mode == LIST_STATIONS && s->country[0];
+	char meta[48] = "";
 	if (with_code) {
-		lv_label_set_text(row->code, s->country);
+		snprintf(meta, sizeof(meta), "%s", s->country);
+	} else if (s->codec[0] || s->bitrate > 0) {
+		if (s->codec[0] && s->bitrate > 0) snprintf(meta, sizeof(meta), "%s %d kbps", s->codec, s->bitrate);
+		else if (s->codec[0]) snprintf(meta, sizeof(meta), "%s", s->codec);
+		else snprintf(meta, sizeof(meta), "%d kbps", s->bitrate);
+	}
+	if (meta[0]) {
+		lv_label_set_text(row->code, meta);
 		show(row->code);
 	} else {
 		hide(row->code);
 	}
-	if (quality != QUALITY_NONE || with_code) {
+	if (quality != QUALITY_NONE || meta[0]) {
 		show(row->detail);
 	} else {
 		hide(row->detail);
@@ -645,6 +661,14 @@ static void row_clicked_cb(lv_event_t *e) {
 		snprintf(terms_title, sizeof(terms_title), "%s", lv_label_get_text(list_title));
 		lv_label_set_text(list_title, terms[index].label);
 		stations_from_terms = true;
+		{
+			char k[48], kl[48];
+			snprintf(k, sizeof(k), "last_term_%d", (int)list_browse);
+			snprintf(kl, sizeof(kl), "last_term_label_%d", (int)list_browse);
+			config_set("radio", k, value);
+			config_set("radio", kl, terms[index].label);
+			config_save();
+		}
 
 		list_mode = LIST_STATIONS;
 		station_count = 0;
@@ -1162,6 +1186,37 @@ static bool list_back_guard(void) {
 
 static void open_browse(radio_browse_t kind, const char *title) {
 	list_browse = kind;
+	config_set_int("radio", "last_browse", (int)kind);
+	config_save();
+
+	/* restore last folder/term for this browse kind */
+	char k[48], kl[48];
+	snprintf(k, sizeof(k), "last_term_%d", (int)kind);
+	snprintf(kl, sizeof(kl), "last_term_label_%d", (int)kind);
+	const char *last_term = config_get("radio", k, "");
+	const char *last_label = config_get("radio", kl, "");
+	if (last_term && last_term[0] && last_label && last_label[0]) {
+		snprintf(terms_title, sizeof(terms_title), "%s", tr(title));
+		lv_label_set_text(list_title, last_label);
+		stations_from_terms = true;
+		list_mode = LIST_STATIONS;
+		station_count = 0;
+		term_count = 0;
+		page_is_search = false;
+		page_offset = 0;
+		page_more = false;
+		page_append = false;
+		page_loading = true;
+		snprintf(page_value, sizeof(page_value), "%s", last_term);
+		sort_button_update();
+		list_rebuild();
+		set_message("loading");
+		last_job_serial = radio_job_serial();
+		radio_request_stations(list_browse, page_value, 0);
+		switch_screen(radiolist_screen);
+		return;
+	}
+
 	stations_from_terms = false;
 	list_mode = LIST_TERMS;
 	term_count = 0;

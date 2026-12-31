@@ -30,7 +30,7 @@
 
 // Fast enough that the number never looks stuck, slow enough that redrawing it
 // costs nothing next to reading tags off a card.
-#define SCAN_POLL_MS 200
+#define SCAN_POLL_MS 500
 
 lv_obj_t *libraryscan_screen;
 

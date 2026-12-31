@@ -156,3 +156,100 @@ Keep existing sync API during migration; port screens one by one.
 - `sonix-player/src/gui/library/medialist.c` (`medialist_open`, `row_at`, `window_cover`, `window_update`, load paths)
 - `sonix-player/src/gui/library/libraryscan.c` (scan/update interaction)
 - runtime logs for `library: list of %d rows built in %u ms` and UI stall observations on device
+
+## Final audit (2026-04-16, pre-implementation)
+
+Scope: #1 only (library/medialist paging + async DB). No code changed.
+
+### Data paths / list kinds (medialist)
+
+- `medialist_open()` (`medialist.c`) handles DB-backed lists: tracks/albums/artists/album artists/genres/years/favorites/most played/playlists. It builds a signature, picks panel (`panel_names`/`panel_tracks`/`panel_artist_albums`), then synchronously calls `library_index_open(kind, filter, filter_value, order, desc)` and `library_index_count()`.
+- Playlists are DB-backed index lists (`LIBRARY_LIST_PLAYLIST`, filter value = playlist name), not `from_paths`.
+- `from_paths` is only the explicit path-array mode (`medialist_open_paths()`); used by `statspage.c` for a 1-item track jump. `from_paths` skips DB index open/window/stale refresh.
+- `medialisthistory.c` is a separate screen (not `medialist.c`) and uses its own history path; not part of this slice except as a later follow-up candidate.
+
+### UI-thread DB calls / contention points
+
+- `library_index_open()` (`library.c`) takes `db_lock` for the whole build: sets generation/domain, bumps SQLite cache (`-2048`), runs COUNT + SELECT rowid/sortkey/name query, allocates rowid array, fills rows+buckets, restores cache (`-256`), releases DB memory, unlocks. Logs when >250ms. Called from UI thread on open and stale refresh.
+- `library_index_window()` takes `db_lock` per window, rejects stale generation (`ix->generation != generation[ix->domain]`), prepares row-by-id SQL once, then steps one query per row (`bind/reset/step`). Returns 0 on stale DB/mismatch; caller sees blanks/missing rows.
+- `panel_refresh_stale()` (`medialist.c`) runs on UI thread: if index stale, synchronously reopens index, swaps handle, resets window/count/row bindings/index buckets, rebuilds extras/layout. Triggered by `window_update()`.
+- `window_cover()` / `row_at()` synchronously fetch a 28-row band (`WINDOW_ROWS`) via `library_index_window()` when scroll moves outside cached window.
+- Per-row rendering does extra DB reads on UI thread for track lists: `row_update_quality()` -> `library_track_audio()`; `row_update_duration()` -> `library_track_duration()`. Menu/actions also call DB (`library_track_album_value`, `library_fav_contains/toggle/remove_many`, `library_album_info/places`, `library_playlist_move` etc.).
+- Selection gather / play menu queue operations can open/read indexes synchronously on UI thread (`sel_gather()` opens `LIBRARY_LIST_TRACKS` index per selected album/artist bucket and windows it; `menu_tracks_open()` clones/opens index; random-track path reads one window row).
+
+### Scan/generation/lock behavior
+
+- Generations are per-domain (`GEN_MEDIA`, `GEN_FAVOURITES`, `GEN_PLAYLISTS`) and bumped on mutations/scan phases (`bump_generation()`; scan bumps MEDIA at key points and on completion). Index stores `generation` + `domain`; stale means domain generation changed.
+- Scan runs in detached background thread (`scan_launch()` -> `scan_thread_func()`), but DB access is serialized by global `db_lock` (same lock used by UI index open/window and metadata/favorites/playlist calls). This is why large scans/opens can stall UI.
+- Scan/update also has cooperative stop/wait (`library_scan_stop_and_wait()` waits up to ~4s) and folder/status shared state; UI polls scan status (`libraryscan.c` timer).
+
+### #1 implementation constraints (from audit)
+
+- Keep `library_index_t`/window API shape usable by existing callers initially; first slice should target medialist track-list window fetch only.
+- Async fetch must carry request identity (panel/list signature + kind/filter/value/order/desc + offset/count + index generation/handle identity) and drop stale responses after panel change/reopen/scan bump.
+- Do not hold `db_lock` across UI callbacks; DB work stays in worker, UI apply happens on LVGL/main thread.
+- Preserve stale-handle behavior: after scan/reopen generation mismatch, UI must reload/reopen rather than trust old row ids.
+- `from_paths` panels and non-paged small/explicit flows can remain sync initially.
+- Risk to watch: per-row `library_track_audio/duration` still synchronous even with async windowing; may need a follow-up batched metadata path if scroll remains janky.
+
+## #1 status (implemented slices)
+
+Host-built (`cd sonix-player && make -j4 host`) after each slice; runtime not verified on device/simulator.
+
+- **Slice 1 (done): async window fetch in `medialist.c`**
+  - Added worker-backed window requests (`window_req_*`), serial/panel/index/offset validation, and LVGL-thread apply.
+  - `window_cover()` no longer calls `library_index_window()` on UI thread for DB-backed panels.
+  - Stale/duplicate responses dropped by panel/index/offset/serial identity.
+
+- **Slice 2 (done): async DB-backed list open in `medialist.c`**
+  - `medialist_open()` for DB-backed lists now opens index off-thread (`open_req_*`), switches screen immediately, then applies result when request/signature still current.
+  - Prevents UI-thread blocking on `library_index_open()` for normal list opens.
+
+- **Slice 3 (done): async stale-index refresh in `medialist.c`**
+  - `panel_refresh_stale()` refreshes stale indexes off-thread (`stale_req_*`); no UI-thread `library_index_open()` on stale refresh.
+  - Apply guarded by panel/signature/current-index identity and pending-open state.
+
+- **Slice 4 (done): async per-row metadata prefetch/cache**
+  - Window worker prefetches track metadata (`library_track_duration`, `library_track_audio`) into `winrow_t` cache.
+  - Row bind uses cached metadata when available to avoid UI-thread DB reads while scrolling track lists.
+
+- **Follow-up slices (done, user-action DB offload in `medialist.c`)**
+  - `queue_random_track()`: random pick/read moved off UI thread (clone index for track-like lists; open track index for album lists in worker).
+  - `play_artist()` album-list case: `library_index_open(... LIBRARY_ORDER_ALBUM ...)` moved off UI thread; UI finishes playback switch on main thread.
+  - Selection gather for album/artist/album-artist actions (`Add to queue`/`Add to playlist`/`Add to favourites`/delete confirm gather): group expansion moved off UI thread; track/playlist selections resolved immediately.
+  - `album_places_load()`: `library_album_places()` DB read moved off UI thread; disc heads/track numbers applied on main thread when panel state still matches.
+
+### Remaining / not in this pass
+
+- Small user-action DB calls still synchronous in medialist (fav toggle/contains, album info/artist lookups, track->album lookup, playlist/fav remove mutations, some menu lookups). Low frequency but still UI-thread DB.
+- `device_state_play_random_album()` does DB work (called from medialist UI callback) but is outside medialist; would need a small device_state/UI contract change to offload cleanly.
+- `library_index_open()` still takes `db_lock` in worker (expected); contention remains possible during scan/other DB work, but no longer blocks LVGL thread for covered paths.
+- Non-medialist screens (`search`, `playlistpage`, `radiolibrary`, etc.) may still do direct DB reads on UI thread.
+- No device runtime profiling done; verify scroll/open latency and no regressions on R1/R3PII.
+
+- **Follow-up slice (done): menu/fav/random-album UI actions**
+  - Track row menu now gathers `library_fav_contains()` / `library_track_album_value()` in a worker before showing popover (`menu_open_*`).
+  - Favourite toggle runs DB contains/toggle in a worker; favourites-row removal is applied on the LVGL thread (`menu_fav_*`).
+  - `Play random album` now runs `device_state_play_random_album()` off the UI thread and only switches/refreshes player on UI completion (`play_menu_random_album_cb` worker).
+
+- **Follow-up slice (done): remaining medialist DB lookups/mutations off UI thread**
+  - Confirmed remove mutations (`playlists_remove_positions` / `library_fav_remove_many`) run in worker (`remove_job_*`); UI refresh/toast applied on LVGL thread.
+  - Album open path now fetches `library_album_artist()` + `library_album_info()` in `open_req_main` worker and stores cached values on panel; `head_build()` uses cached info (no UI-thread DB).
+  - Playlist selection path gathers selected track paths via index clone in worker (avoids uncached-window UI reads).
+  - Album-head first-cover lookup uses async index read when window not cached (`head_cover_*`), avoiding sync DB/window read.
+
+### Remaining / not in this pass (narrow)
+
+- `library_track_album_value()` remains in `np_cache_refresh()` (medialist now-playing cache) as a single-row point lookup on track change only (not list/index/window/scan path).
+- `device_state_play_random_album()` now runs off UI thread when launched from medialist, but its DB/start logic remains coupled inside device_state.
+- Non-medialist screens (`search`, `playlistpage`, `radiolibrary`, etc.) may still do direct DB reads on UI thread (outside #1 medialist anchor scope).
+- No device/simulator runtime verification in this environment.
+
+## #3 status (started, low-risk slice)
+
+Host-built (`cd sonix-player && make -j4 host`), no device/runtime verification.
+
+- `sonix-player/src/system/library/library.c`: increased scan commit batch from 50 -> 250 (`SCAN_COMMIT_EVERY`) and log interval from 200 -> 500 (`SCAN_LOG_EVERY`) to reduce commit/fsync/lock churn and log noise during scans.
+- `sonix-player/src/gui/library/libraryscan.c`: reduced scan progress poll timer from 200ms -> 500ms.
+
+Not done (higher risk / needs measurement): true incremental full-rescan diff (avoid wipe+rebuild when possible), lock-scope batching across multiple inserts, scan/update metadata skip by mtime/size beyond existing detect-changes path, and device measurements.

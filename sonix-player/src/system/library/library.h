@@ -115,6 +115,9 @@ typedef enum {
 // [library] split_artists (off) and artist_separators (; / & feat.).
 bool library_split_artists(void);
 void library_set_split_artists(bool on);
+// When split is on: keep only the first parsed name instead of filing under all.
+bool library_artist_split_primary(void);
+void library_set_artist_split_primary(bool on);
 unsigned library_artist_separators(void);
 void library_set_artist_separators(unsigned separators);
 
@@ -127,6 +130,9 @@ void library_set_split_album_artists(bool on);
 // [library] split_genres (off) and genre_separators (; / ,).
 bool library_split_genres(void);
 void library_set_split_genres(bool on);
+// When split is on: keep only the first parsed genre instead of filing under all.
+bool library_genre_split_primary(void);
+void library_set_genre_split_primary(bool on);
 unsigned library_genre_separators(void);
 void library_set_genre_separators(unsigned separators);
 
@@ -411,6 +417,7 @@ typedef struct {
 	int rate; // Hz, 0 when the scan could not read it
 	int bits; // 0 when the scan could not read it
 	int kbps; // size * 8 / length; 0 without a length, or for a track of a CUE sheet
+	long duration_sec; // seconds, -1 when unknown/not indexed
 } library_track_audio_t;
 
 bool library_track_audio(const char *path, library_track_audio_t *out);
@@ -560,6 +567,7 @@ typedef struct library_index library_index_t;
 // sort. NULL when the list cannot be built.
 library_index_t *library_index_open(library_list_t kind, library_filter_t filter, const char *value,
 									library_order_t order, bool desc);
+library_index_t *library_index_retain(library_index_t *ix);
 void library_index_close(library_index_t *ix);
 
 

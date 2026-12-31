@@ -1038,7 +1038,16 @@ static void set_over_cover(bool on) {
 	}
 
 	// The floating chevron parks over the artwork's top-left corner.
-	back_btn_over_cover(on);
+	bool cover_light = false;
+	if (on) {
+		if (current_cover.has_tone) {
+			cover_light = current_cover.tone_light;
+		} else if (album_tone) {
+			int r = (album_tone >> 16) & 0xFF, g = (album_tone >> 8) & 0xFF, b = album_tone & 0xFF;
+			cover_light = ((r * 299 + g * 587 + b * 114) / 1000) >= 160;
+		}
+	}
+	back_btn_over_cover(on, cover_light);
 }
 
 // Told before the loaded track's artwork is freed. The screensaver borrows
@@ -1727,11 +1736,17 @@ static void lyrics_look(bool on) {
 		on = false; // Studio is the look already
 	}
 	const lv_image_dsc_t *backdrop = lyrics_backdrop();
+	int bg = (int)config_get_int("nowplaying", "bg_style", 0);
+	if (on && bg != 0) {
+		/* solid/album: don't force blur backdrop */
+		on = false;
+	}
 	if (on && !backdrop) {
 		on = false;
 	}
 	if (on) {
 		lv_image_set_src(studio_bg, backdrop);
+		lv_obj_set_style_bg_opa(studio_bg, LV_OPA_TRANSP, 0);
 		lv_obj_set_hidden(studio_bg, false);
 		lv_obj_move_background(studio_bg);
 		lv_obj_set_style_bg_opa(cover_panel, LV_OPA_TRANSP, 0);
@@ -1739,6 +1754,7 @@ static void lyrics_look(bool on) {
 		lv_obj_set_style_bg_image_opa(player_menu, LV_OPA_TRANSP, 0);
 	} else if (lyrics_look_on && !layout_studio_now) {
 		lv_obj_set_hidden(studio_bg, true);
+		lv_obj_set_style_bg_opa(studio_bg, LV_OPA_TRANSP, 0);
 		lv_obj_remove_local_style_prop(cover_panel, LV_STYLE_BG_OPA, 0);
 		lv_obj_remove_local_style_prop(player_menu, LV_STYLE_BG_OPA, 0);
 		lv_obj_remove_local_style_prop(player_menu, LV_STYLE_BG_IMAGE_OPA, 0);
@@ -2726,10 +2742,19 @@ static void studio_refresh_cover(void) {
 	}
 
 	if (studio_bg) {
-		lv_image_set_src(studio_bg, current_backdrop.pixels ? &current_backdrop.dsc : NULL);
-		if (current_backdrop.pixels) {
+		int bg = (int)config_get_int("nowplaying", "bg_style", 0);
+		if (bg == 0 && current_backdrop.pixels) {
+			lv_image_set_src(studio_bg, &current_backdrop.dsc);
+			lv_obj_set_style_bg_opa(studio_bg, LV_OPA_TRANSP, 0);
+			lv_obj_set_hidden(studio_bg, false);
+		} else if (bg == 2 && album_tone) {
+			lv_image_set_src(studio_bg, NULL);
+			lv_obj_set_style_bg_color(studio_bg, lv_color_hex(album_tone), 0);
+			lv_obj_set_style_bg_opa(studio_bg, LV_OPA_COVER, 0);
 			lv_obj_set_hidden(studio_bg, false);
 		} else {
+			lv_image_set_src(studio_bg, NULL);
+			lv_obj_set_style_bg_opa(studio_bg, LV_OPA_TRANSP, 0);
 			lv_obj_set_hidden(studio_bg, true);
 		}
 	}
@@ -2944,6 +2969,18 @@ static void apply_layout(void) {
 		// its own text ends -- up to what is left of the sleeve once the star's
 		// disc and the margins are taken off.
 		int room = cover_box_w - 2 * ALT_PAD - ALT_FAV_SIZE - 2 * ALT_PILL_PAD_H - 24;
+		if (config_get_bool("nowplaying", "show_format", true)) {
+			/* reserve right side for format pill to avoid overlap */
+			int reserve = 170;
+			if (alt_format_pill && !lv_obj_has_flag(alt_format_pill, LV_OBJ_FLAG_HIDDEN)) {
+				lv_obj_update_layout(alt_format_pill);
+				int fw = lv_obj_get_width(alt_format_pill);
+				if (fw > 40) reserve = fw + 24;
+			}
+			int room2 = cover_box_w - 2 * ALT_PAD - reserve;
+			if (room2 < room) room = room2;
+		}
+		if (room < 80) room = 80;
 		if (song_title_label) {
 			lv_obj_set_parent(song_title_label, alt_title_pill);
 			lv_obj_set_width(song_title_label, LV_SIZE_CONTENT);
@@ -2966,11 +3003,14 @@ static void apply_layout(void) {
 				lv_obj_set_style_text_align(format_label, LV_TEXT_ALIGN_RIGHT, 0);
 				lv_obj_set_style_text_opa(format_label, LV_OPA_70, 0);
 				lv_obj_set_width(format_label, LV_SIZE_CONTENT);
-				lv_obj_set_hidden(format_label, false);
-				lv_obj_set_hidden(alt_format_pill, false);
+				{
+					bool show_format = config_get_bool("nowplaying", "show_format", true);
+					lv_obj_set_hidden(format_label, !show_format);
+					lv_obj_set_hidden(alt_format_pill, !show_format);
+				}
 				lv_obj_move_foreground(alt_format_pill);
 			} else {
-				lv_obj_set_hidden(format_label, true);
+				lv_obj_set_hidden(format_label, !config_get_bool("nowplaying", "show_format", true));
 			}
 		}
 		if (song_side_obj) {
@@ -3256,7 +3296,7 @@ static void wave_refresh(const char *path, double position) {
 	int had = wave_ready;
 	uint8_t before[WAVEFORM_BARS];
 	memcpy(before, wave_bars, sizeof(before));
-	if (path && path[0]) {
+	if (path && path[0] && config_get_bool("nowplaying", "show_waveform", true)) {
 		wave_ready = waveform_get(path, wave_bars);
 	} else {
 		wave_ready = 0;
@@ -3271,6 +3311,24 @@ static void wave_refresh(const char *path, double position) {
 	wave_drawn = px;
 	wave_drawn_tone = tone;
 	wave_paint(px);
+}
+
+// Drop the drawn shape when the track changes, so the old track's waveform
+// does not linger on screen until the new one has been worked out.
+static void wave_reset(void) {
+	wave_ready = 0;
+	wave_drawn = -1;
+	wave_drawn_tone = 0;
+	memset(wave_bars, 0, sizeof(wave_bars));
+	if (wave_canvas && layout_wave_now) {
+		wave_paint(0);
+		// The new shape will be worked out on a worker thread; poll quickly so
+		// it appears as soon as it is ready rather than on the next slow tick.
+		if (progress_slider_timer) {
+			lv_timer_set_period(progress_slider_timer, 150);
+			lv_timer_resume(progress_slider_timer);
+		}
+	}
 }
 
 // The size the sleeve is asked for in the arrangement in force (see
@@ -3378,7 +3436,11 @@ static void refresh_cover(const char *filepath) {
 	if (!cover_img)
 		return;
 
-	snprintf(cover_shown_path, sizeof(cover_shown_path), "%s", filepath ? filepath : "");
+	const char *next_path = filepath ? filepath : "";
+	if (strcmp(cover_shown_path, next_path) != 0) {
+		wave_reset();
+	}
+	snprintf(cover_shown_path, sizeof(cover_shown_path), "%s", next_path);
 
 	if (cover_shown_id != 0 && current_cover.pixels && filepath && filepath[0]) {
 		cover_id_state = COVER_ID_NEW_TRACK;
@@ -3928,11 +3990,12 @@ static void fav_btn_event_cb(lv_event_t *e) {
 
 // The format line, the way the stock player writes it: "16/44.1 FLAC".
 static void update_format_label(const device_state_t *state) {
+	bool show_format = config_get_bool("nowplaying", "show_format", true);
 	// The mark beside it in Studio, which is the same question asked of the
 	// stream rather than of the library. Here because this is where the format
 	// line is worked out, and the two say one thing between them.
 	if (layout_studio_now && studio_quality_icon) {
-		const lv_image_dsc_t *mark = studio_quality_mark(state);
+		const lv_image_dsc_t *mark = show_format ? studio_quality_mark(state) : NULL;
 		if (mark) {
 			lv_image_set_src(studio_quality_icon, mark);
 			lv_obj_set_hidden(studio_quality_icon, false);
@@ -3942,6 +4005,11 @@ static void update_format_label(const device_state_t *state) {
 	}
 
 	if (!format_label) {
+		return;
+	}
+	if (!show_format) {
+		lv_label_set_text(format_label, "");
+		if (alt_format_pill) lv_obj_set_hidden(alt_format_pill, true);
 		return;
 	}
 
@@ -3954,8 +4022,10 @@ static void update_format_label(const device_state_t *state) {
 		radio_get_now(&now);
 		if (now.bits > 0 && now.sample_rate > 0 && now.codec[0]) {
 			lv_label_set_text_fmt(format_label, "%d/%g %s", now.bits, now.sample_rate / 1000.0, now.codec);
+		} else if (now.bitrate > 0 && now.codec[0]) {
+			lv_label_set_text_fmt(format_label, "%d kbps %s", now.bitrate, now.codec);
 		} else if (now.bitrate > 0) {
-			lv_label_set_text_fmt(format_label, "%d kbps %s", now.bitrate, now.codec[0] ? now.codec : "MP3");
+			lv_label_set_text_fmt(format_label, "%d kbps", now.bitrate);
 		} else if (now.codec[0]) {
 			lv_label_set_text(format_label, now.codec);
 		} else {
@@ -4250,6 +4320,12 @@ static void update_progress(void) {
 
 	set_progress_label(state.progress_current_secs, current_total_length);
 	wave_refresh(cover_shown_path, state.progress_current_secs);
+	// The shape is worked out on a worker thread: while it is still arriving,
+	// poll quickly so the finished result appears as soon as it is ready.
+	if (layout_wave_now && cover_shown_path[0] && waveform_pending(cover_shown_path)) {
+		lv_timer_set_period(progress_slider_timer, 150);
+		lv_timer_resume(progress_slider_timer);
+	}
 	if (state.status == AUDIO_STATUS_PLAYING && !state.live) {
 		device_state_read_ahead(state.progress_current_secs, state.progress_total_secs);
 	}
